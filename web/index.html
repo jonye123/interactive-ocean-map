@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pacific ocean map</title>
+<meta name="claude:search" content="An interactive map of the Pacific Ocean divided into 5-degree regions. Click a region to see its surface water conditions: temperature, temperature anomaly, chlorophyll, water clarity and salinity, from NOAA satellite data. Styled like a nautical survey chart with a legend panel.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Overpass:wght@400;600;800&display=swap">
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <div id="map" aria-label="Map of the Pacific Ocean split into regions"></div>
+  <aside id="panel">
+    <h1>Pacific surface conditions</h1>
+    <p class="lede">Each square is a 5° region. Pick a layer, then click a region to read its water.</p>
+
+    <div id="layers" role="radiogroup" aria-label="Map layer"></div>
+    <div id="legend"></div>
+
+    <section id="detail" aria-live="polite">
+      <p class="hint">No region selected yet. Click anywhere on the coloured water.</p>
+    </section>
+
+    <footer id="sources"></footer>
+  </aside>
+  <p id="status">Loading map…</p>
+</main>
+<script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
