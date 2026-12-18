@@ -37,20 +37,87 @@ the ocean in half. We use 0..360 longitudes for regions (so the Pacific is one c
 and make coastline outlines continuous too. If you see stripes across the map later, this is the usual
 culprit.
 
-## Why each piece
+## Phase 1: database and API
 
-| Piece | Choice now | Why | Likely next |
+```
+                     your machine                                 docker compose
+ [ NOAA ERDDAP ] --> pipeline/ingest.py --(upsert)--> [ PostGIS ] <--(SELECT)-- [ FastAPI ] <-- browser
+                          |                              ^                         |
+                          +--> ingest_runs (log)         |                         +--> serves web/ too
+                                                         +-- export_static.py --> web/data/*.json (static mode)
+```
+
+### What changed and why
+
+**History.** Phase 0 kept only the newest month in a JSON file. Now every month is a row in
+`region_stats (region_id, variable, time, mean, min, max, n)`. One table in "long" format (one row per
+measurement) instead of one column per variable means adding oxygen or pH later is new *rows*, not a schema
+change.
+
+**Indexes match the questions.** The app asks two things:
+- "colour the map": all regions for one variable at one time, served by the `(variable, time)` index;
+- "show this region's history": one region, one variable, all times, served by the primary key
+  `(region_id, variable, time)`, whose column order makes it a single range scan.
+Pick indexes by listing your queries first, not by guessing.
+
+**Writes are idempotent.** Every insert is `on conflict ... do update`. A nightly job *will* fail halfway
+or run twice one day; with upserts, re-running is always safe. Each `(variable, month)` is its own
+transaction, so one NOAA timeout doesn't throw away the other months.
+
+**Observability from day one.** `ingest_runs` records what was asked, what came back, how many rows,
+and the error if any. "Why is this region blank for June?" becomes a query instead of a mystery.
+
+**Reads and writes are separated.** The API never talks to NOAA and never writes. A slow download can't
+slow down a click, and the API could be scaled to several copies without them stepping on each other.
+
+**PostGIS earns its place.** `/api/regions/at?lon=&lat=` answers "which region is this point in?" with
+`ST_Intersects` and a GiST spatial index. The same machinery will match reef locations and fish sightings
+to regions in phases 4–5. The API also builds the regions GeoJSON inside the database (`ST_AsGeoJSON`).
+
+**A connection pool.** Opening a database connection costs a network round trip plus authentication.
+The API keeps a pool of open connections and lends them out per request.
+
+**Caching hints.** Regions get `Cache-Control: max-age=86400`, stats `3600`. Data changes at most once
+per ingest, so browsers (and later a CDN) can skip asking. That is the cheapest performance win there is.
+
+**One seam in the front end.** `app.js` talks to a tiny "data source" interface with two implementations:
+API and static files. The page works in both modes, which also means the static preview keeps working.
+
+### The API
+
+| Endpoint | Answers |
+|---|---|
+| `GET /api/variables` | what is measured and which time steps exist |
+| `GET /api/regions` | region shapes (GeoJSON) |
+| `GET /api/map/{variable}?at=` | one number per region for colouring, newest on or before `at` |
+| `GET /api/regions/{id}?at=` | a region's values for every variable |
+| `GET /api/regions/{id}/history?variable=&from=&to=` | time series for the chart |
+| `GET /api/regions/at?lon=&lat=` | which region contains a point |
+
+Try them all at `http://localhost:8000/docs`; FastAPI generates that page from the code.
+
+### Deliberately not done yet
+
+- **Scheduling.** Ingest runs when you run it. Phase 2 adds a nightly job.
+- **Migrations.** `db/schema.sql` is applied once. When the schema starts changing, a migration tool
+  (Alembic) will track versions.
+- **Vector tiles.** 664 regions as GeoJSON is ~160 KB; fine. Finer regions will need tiles.
+- **Auth and rate limits.** Read-only public data; not needed until it's online.
+
+## Choices so far
+
+| Piece | Phase 0 | Phase 1 (now) | Likely next |
 |---|---|---|---|
-| Data access | ERDDAP griddap URLs | No login, one URL = one subset, can sample with a stride | Add Copernicus Marine for O2, pH, nutrients |
-| Summary storage | JSON files | Zero setup; fine for ~700 regions × 5 variables | PostGIS table `region_stats(region_id, variable, time, mean, min, max, n)` |
-| API | none (static files) | Nothing to deploy | FastAPI: `/regions/{id}/stats?from=&to=` once there is history |
-| Map | MapLibre GL JS + GeoJSON | Open source, GPU-drawn, handles thousands of shapes | Vector tiles (PMTiles) when regions get finer |
-| Scheduling | run by hand | First draft | Nightly job (cron / GitHub Actions) |
+| Data access | ERDDAP griddap URLs | same, plus a chosen month | Copernicus Marine for O2, pH, nutrients |
+| Storage | JSON file | PostGIS, history kept | partitions by year if it grows large |
+| API | none | FastAPI, read-only | add caching layer / CDN when deployed |
+| Map | MapLibre + GeoJSON | same, month picker + history chart | vector tiles (PMTiles) for finer regions |
+| Scheduling | by hand | by hand | nightly job (cron / GitHub Actions) |
 
 ## Phases
 
-0. **Static prototype** (this): one snapshot, five surface variables, 5° grid.
-1. Database + API, keep history so you can see change over time.
+0. Static prototype: one snapshot, five surface variables, 5° grid. Done.
+1. **Database + API, keep history** (this). Done.
 2. Nightly automation, tiles, caching.
 3. Deploy online.
 4. Reefs (Allen Coral Atlas, Coral Reef Watch bleaching alerts).
@@ -58,7 +125,9 @@ culprit.
 
 ## Things worth learning next
 
-- Try changing `CELL_DEG` in `config.py` to 2.5 and re-running the pipeline: 4× the regions. Watch file size
-  and map speed. That pressure is what motivates vector tiles and a database.
+- Run `explain analyze` on the history query in `api/main.py` and find the index it uses. Then imagine the
+  primary key ordered as (`time, region_id, variable`) and work out why that query would get slower.
+- Try changing `CELL_DEG` in `config.py` to 2.5 and reloading: 4× the regions. Watch the GeoJSON size
+  and map speed. That pressure is what motivates vector tiles.
 - Read one ERDDAP URL from `ingest.py` in your browser and change the stride. That is "push the query to the
   data server" in practice.

@@ -1,6 +1,7 @@
 # Interactive Ocean Map
 
-An interactive map of the Pacific Ocean. Click a region to see its surface water conditions:
+An interactive map of the Pacific Ocean. Click a region to see its surface water conditions,
+and how they have changed month by month:
 
 | Layer | What it tells you | Source (via NOAA CoastWatch ERDDAP) |
 |---|---|---|
@@ -10,60 +11,88 @@ An interactive map of the Pacific Ocean. Click a region to see its surface water
 | Water clarity (Kd490) | How quickly sunlight fades with depth | NOAA S-NPP VIIRS, monthly |
 | Sea surface salinity | Fresher (rain, rivers, ice) or saltier (evaporation) | ESA SMOS, 3-day |
 
-This is **phase 0** of the plan: a static prototype with no server. Later phases add a database and API,
-nightly updates, deeper chemistry (oxygen, pH, nutrients), then reefs and fish.
-See [docs/architecture.md](docs/architecture.md) for the design and the reasons behind it.
+**Where we are:** phase 1 of the plan, a PostGIS database and a FastAPI service, keeping history.
+See [docs/architecture.md](docs/architecture.md) for how it fits together and why.
 
-## Run it
+## Run it (phase 1: database + API)
 
-```bash
-cd web
-python3 -m http.server 8000
-# open http://localhost:8000
-```
-
-The page needs to be served over HTTP (not opened as a file) because it `fetch()`es its data files.
-
-## Refresh the data
+You need Docker Desktop and Python 3.10+.
 
 ```bash
+# 1. Start the database and the API (first run downloads the PostGIS image)
+docker compose up -d
+
+# 2. Install the pipeline's two libraries on your machine
 pip install -r pipeline/requirements.txt
-python3 pipeline/regions.py   # rebuild the region grid  -> web/data/regions.geojson
-python3 pipeline/ingest.py    # download latest data     -> web/data/region_stats.json
+
+# 3. Load the region grid, then data
+python pipeline/regions.py --db             # 664 regions into the database
+python pipeline/ingest.py --months-back 12  # newest month + 12 months of history from NOAA
+#   (no internet / NOAA down? load the committed snapshot instead:
+#    python pipeline/load_snapshot.py)
+
+# 4. Open the map and the API docs
+open http://localhost:8000           # the map, now with a month picker and history chart
+open http://localhost:8000/docs      # every API endpoint, try them in the browser
 ```
 
-`ingest.py` asks ERDDAP for the newest month of each dataset, sampled about every 1°, and averages the samples
-inside each region (also keeping min, max and sample count). It takes a few minutes; the ERDDAP server is
-sometimes slow or returns 503, in which case run it again.
+The pipeline talks to the database on `localhost:5432` (user/password `ocean`/`ocean`, local only).
+Set `DATABASE_URL` to point it elsewhere.
 
-**About the committed snapshot:** the `region_stats.json` in this first commit was pulled with the same ERDDAP
-queries but assembled outside the script, so it holds region means only. The first real `ingest.py` run will add
-min/max/count, which the page already knows how to show.
+`ingest.py` is safe to re-run: every write is an upsert, so repeats never duplicate rows. Each
+attempt is logged; to see what happened:
+
+```bash
+docker compose exec db psql -U ocean -c "select variable, requested, data_time, status, rows_written, error from ingest_runs order by id desc limit 20"
+```
+
+The ERDDAP server is sometimes slow or answers 503. Failed steps are logged and skipped; run the
+same command again later and it will fill the gaps.
+
+## Run it without the API (phase 0 mode)
+
+The page still works from plain files, using the snapshot in `web/data/` (newest month only, no history):
+
+```bash
+cd web && python3 -m http.server 8000
+```
+
+Refresh that snapshot from the database with `python pipeline/export_static.py`.
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+createdb ocean_test   # or: docker compose exec db createdb -U ocean ocean_test
+TEST_DATABASE_URL=postgresql://ocean:ocean@localhost:5432/ocean_test pytest
+```
+
+Pure-logic tests always run; API and database tests run when `TEST_DATABASE_URL` is set.
+GitHub Actions runs both on every push.
 
 ## Layout
 
 ```
+db/schema.sql          tables: regions, variables, region_stats, ingest_runs
 pipeline/
-  config.py     what we measure: datasets, variables, the Pacific outline, grid size
-  regions.py    builds the region grid (5° squares inside the Pacific outline)
-  ingest.py     downloads the data and summarises it per region
-web/
-  index.html    the page
-  app.js        map, layer switcher, click-to-inspect panel (MapLibre GL JS)
-  style.css
-  data/         files the page loads (regions, stats, coastlines)
-docs/
-  architecture.md
+  config.py            what we measure: datasets, variables, the Pacific outline, grid size
+  regions.py           builds the region grid; --db loads it
+  ingest.py            downloads from NOAA, summarises per region, upserts into region_stats
+  load_snapshot.py     loads web/data/region_stats.json into the database (offline start)
+  export_static.py     writes the newest numbers back out to web/data/ for static mode
+  db.py                upserts and the ingest_runs log
+api/main.py            FastAPI: read-only endpoints under /api, also serves web/
+web/                   the map page (MapLibre GL JS); works with the API or static files
+tests/                 pytest
+docker-compose.yml     PostGIS + API
 ```
 
 ## Assumptions to revisit
 
-These were picked to get a first draft running; none are locked in.
-
-- **Regions are 5° squares.** Simple and good enough to see patterns. The plan is to move to H3 hexagons
-  (equal-area) and offer ocean provinces (Longhurst) as a grouping. Only `regions.py` would change.
-- **Surface only, latest month only.** No depth profiles or history yet.
-- **"Pacific"** is a hand-drawn outline in `config.py` (120°E to 70°W, 60°S to 60°N).
+- **Regions are 5° squares.** The database has a `scheme` column so H3 hexagons or ocean provinces can sit
+  alongside later.
+- **Surface only.** No depth profiles yet.
+- **Salinity is a 3-day snapshot** near the middle of each month, not a monthly mean.
 - **No login-required data yet.** Oxygen, pH and nutrients come from Copernicus Marine, which needs a free account.
 
 Coastlines: Natural Earth (public domain). Map rendering: MapLibre GL JS.

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Pacific ocean map</title>
-<meta name="claude:search" content="An interactive map of the Pacific Ocean divided into 5-degree regions. Click a region to see its surface water conditions: temperature, temperature anomaly, chlorophyll, water clarity and salinity, from NOAA satellite data. Styled like a nautical survey chart with a legend panel.">
+<meta name="claude:search" content="An interactive map of the Pacific Ocean divided into 5-degree regions. Click a region to see its surface water conditions (temperature, temperature anomaly, chlorophyll, water clarity and salinity, from NOAA satellite data) and how they changed month by month. Styled like a nautical survey chart with a legend panel.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Overpass:wght@400;600;800&display=swap">
 <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css">
@@ -18,6 +18,7 @@
     <p class="lede">Each square is a 5° region. Pick a layer, then click a region to read its water.</p>
 
     <div id="layers" role="radiogroup" aria-label="Map layer"></div>
+    <label id="when-row" hidden>Month <select id="when"></select></label>
     <div id="legend"></div>
 
     <section id="detail" aria-live="polite">

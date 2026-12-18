@@ -1,28 +1,30 @@
-"""Download the latest surface data from NOAA ERDDAP and summarise it per region.
+"""Download surface data from NOAA ERDDAP, summarise it per region, save to the database.
 
-Run:  python pipeline/ingest.py
-Out:  web/data/region_stats.json
+Run (database must be up and regions loaded, see README):
+    python pipeline/ingest.py                    # newest time step of every variable
+    python pipeline/ingest.py --months-back 12   # also backfill the 12 months before that
+    python pipeline/ingest.py --month 2026-06    # one specific month
+    python pipeline/ingest.py --variables sst,salinity
 
-This is the "batch job" in the system design: it does the slow, heavy work
-(downloading satellite grids) ahead of time, so that clicking a region on the
-map is just a lookup in a small file.
+This is the "batch job" in the system design: it does the slow, heavy work (downloading
+satellite grids) ahead of time, so the API only reads small precomputed rows.
 
-Steps for each variable in config.VARIABLES:
-  1. Ask ERDDAP for the newest time step, sampled every ~1° (the `stride`).
+For each variable and each requested time:
+  1. Ask ERDDAP for that time step, sampled every ~1 degree (the `stride`).
   2. Drop land / cloud points (ERDDAP returns them as null).
-  3. Put each sample in its 5° cell and keep count, mean, min and max.
+  3. Put each sample in its region and keep count, mean, min and max.
+  4. Upsert the result into region_stats, logging the attempt in ingest_runs.
+Each (variable, time) is its own transaction, so one failure doesn't lose the others.
 """
-import json
-from datetime import datetime, timezone
-from pathlib import Path
+import argparse
+import sys
+from datetime import date
 
 import requests
 
+import db
 from config import ERDDAP, LAT_MAX, LAT_MIN, LON_MAX, LON_MIN, VARIABLES
-from regions import OUT as REGIONS_FILE
 from regions import cell_of, region_id
-
-OUT = Path(__file__).resolve().parent.parent / "web" / "data" / "region_stats.json"
 
 
 def lon_ranges(cfg):
@@ -31,22 +33,26 @@ def lon_ranges(cfg):
         return [(LON_MIN, LON_MAX)]
     # A -180..180 dataset needs two requests: west of the antimeridian
     # (120E..180) and east of it (180..70W, written as -180..-70).
-    return [(LON_MIN, 179.99), (-180.0, LON_MAX - 360.0)]
+    return [(LON_MIN, 179.99), (-179.99, LON_MAX - 360.0)]
 
 
-def griddap_url(cfg, lon0, lon1):
+def griddap_url(cfg, lon0, lon1, when="last"):
+    """`when` is 'last' or an ISO date; ERDDAP picks the nearest time step to a date."""
     s = cfg["stride"]
+    t = "[(last)]" if when == "last" else f"[({when}T00:00:00Z)]"
     lat = f"[({LAT_MAX}):{s}:({LAT_MIN})]" if cfg["lat_desc"] else f"[({LAT_MIN}):{s}:({LAT_MAX})]"
-    query = f"{cfg['var']}[(last)]{cfg['extra']}{lat}[({lon0}):{s}:({lon1})]"
+    query = f"{cfg['var']}{t}{cfg['extra']}{lat}[({lon0}):{s}:({lon1})]"
     return f"{ERDDAP}/griddap/{cfg['dataset']}.json?{query}"
 
 
-def fetch(cfg):
+def fetch(cfg, when="last"):
     """Yield (time, lat, lon360, value) for every non-null sample."""
     for lon0, lon1 in lon_ranges(cfg):
-        url = griddap_url(cfg, lon0, lon1)
+        url = griddap_url(cfg, lon0, lon1, when)
         print("  GET", url)
-        table = requests.get(url, timeout=300).json()["table"]
+        resp = requests.get(url, timeout=300)
+        resp.raise_for_status()
+        table = resp.json()["table"]
         cols = table["columnNames"]
         it, ilat, ilon, ival = (cols.index("time"), cols.index("latitude"),
                                 cols.index("longitude"), cols.index(cfg["var"]))
@@ -57,6 +63,7 @@ def fetch(cfg):
 
 
 def summarise(samples, valid_ids):
+    """Group samples by region. Returns ({region_id: stats}, newest time seen)."""
     cells, times = {}, set()
     for t, lat, lon, v in samples:
         rid = region_id(*cell_of(lat, lon))
@@ -71,32 +78,66 @@ def summarise(samples, valid_ids):
     out = {rid: {"mean": round(c["sum"] / c["n"], 4), "min": round(c["min"], 4),
                  "max": round(c["max"], 4), "n": c["n"]}
            for rid, c in cells.items()}
-    return out, sorted(times)
+    return out, (max(times) if times else None)
 
 
-def main():
-    regions = json.loads(REGIONS_FILE.read_text())
-    valid_ids = {f["properties"]["region_id"] for f in regions["features"]}
+def mid_months(end, count):
+    """The 15th of `count` months ending at `end` (a date), newest first."""
+    y, m = end.year, end.month
+    for _ in range(count):
+        yield date(y, m, 15).isoformat()
+        y, m = (y, m - 1) if m > 1 else (y - 1, 12)
 
-    result = {
-        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "variables": {},
-        "regions": {rid: {} for rid in sorted(valid_ids)},
-    }
-    for key, cfg in VARIABLES.items():
-        print(f"{key}: {cfg['dataset']}")
-        stats, times = summarise(fetch(cfg), valid_ids)
-        result["variables"][key] = {
-            "label": cfg["label"], "units": cfg["units"], "source": cfg["source"],
-            "dataset": cfg["dataset"], "time": times[-1] if times else None,
-        }
-        for rid, s in stats.items():
-            result["regions"][rid][key] = s
-        print(f"  {len(stats)} regions with data")
 
-    OUT.write_text(json.dumps(result, separators=(",", ":")))
-    print(f"wrote {OUT}")
+def ingest_one(conn, key, cfg, when, valid_ids):
+    with db.ingest_run(conn, key, when) as run:
+        stats, t = summarise(fetch(cfg, when), valid_ids)
+        if t is None:
+            raise RuntimeError("no ocean samples returned")
+        run["data_time"] = t
+        run["rows_written"] = db.upsert_stats(conn, key, t, stats)
+    print(f"  {key} @ {t}: {len(stats)} regions")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--variables", help="comma-separated keys (default: all)")
+    p.add_argument("--month", help="YYYY-MM: ingest just this month instead of the newest data")
+    p.add_argument("--months-back", type=int, default=0,
+                   help="after the newest data, also backfill this many earlier months")
+    args = p.parse_args(argv)
+
+    keys = args.variables.split(",") if args.variables else list(VARIABLES)
+    if args.month:
+        y, m = map(int, args.month.split("-"))
+        whens = [date(y, m, 15).isoformat()]
+    else:
+        whens = ["last"]
+        if args.months_back:
+            today = date.today()
+            whens += list(mid_months(date(today.year, today.month, 1), args.months_back + 1))[1:]
+
+    failures = 0
+    with db.connect() as conn:
+        db.upsert_variables(conn, VARIABLES)
+        conn.commit()
+        with conn.cursor() as cur:
+            cur.execute("select region_id from regions")
+            valid_ids = {r[0] for r in cur.fetchall()}
+        if not valid_ids:
+            sys.exit("No regions in the database yet. Run: python pipeline/regions.py --db")
+        for key in keys:
+            cfg = VARIABLES[key]
+            print(f"{key}: {cfg['dataset']}")
+            for when in whens:
+                try:
+                    ingest_one(conn, key, cfg, when, valid_ids)
+                except Exception as e:  # keep going; the failure is logged in ingest_runs
+                    failures += 1
+                    print(f"  {key} @ {when} FAILED: {e}")
+    print("done" + (f", {failures} failed (see ingest_runs)" if failures else ""))
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

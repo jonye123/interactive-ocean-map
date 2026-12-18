@@ -1,9 +1,11 @@
 // Pacific ocean map: front end.
-// Loads three static files made by the pipeline and draws them with MapLibre:
-//   data/regions.geojson    the region shapes (one 5° square each)
-//   data/region_stats.json  per-region numbers, keyed by region_id
-//   data/land.geojson       coastlines (Natural Earth, public domain)
-// Clicking a region is a lookup in region_stats; no server is involved yet.
+// Two ways to get data, behind one interface (see `staticSource` and `apiSource`):
+//   - API mode: when served by the FastAPI app (docker compose up), it asks /api/...
+//     for regions, map colours, a region's values and its history.
+//   - Static mode: anywhere else (e.g. a plain file server), it reads the snapshot files
+//     in data/ made by pipeline/export_static.py. No history in this mode.
+// The rest of the page doesn't know which one it is talking to. Swapping the backend
+// without touching the UI is the point of that seam.
 {
   // How each variable is coloured and explained. `log` = colour on a log scale.
   const LAYERS = {
@@ -38,8 +40,38 @@
     return t ? t === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
   };
 
-  let stats, regions, active = 'sst', selected = null, hovered = null, map;
+  let src, regions, active = 'sst', at = '', selected = null, hovered = null, map, shown = null, detailReq = 0;
 
+  async function load(path) {
+    const r = await fetch(path);
+    if (!r.ok) throw new Error(`${path}: ${r.status}`);
+    return r.json();
+  }
+
+  // ---- data sources -------------------------------------------------------------------
+  async function staticSource() {
+    const [rg, st] = await Promise.all([load('data/regions.geojson'), load('data/region_stats.json')]);
+    const variables = Object.fromEntries(Object.entries(st.variables).map(([k, v]) => [k, { ...v, times: v.time ? [v.time] : [] }]));
+    return {
+      mode: 'static', regions: rg, variables,
+      values: async key => ({ time: st.variables[key].time, values: Object.fromEntries(Object.entries(st.regions).filter(([, r]) => r[key]).map(([id, r]) => [id, r[key].mean])) }),
+      region: async id => Object.fromEntries(Object.entries(st.regions[id] || {}).map(([k, r]) => [k, { ...r, time: st.variables[k].time }])),
+      history: async (id, key) => (st.regions[id]?.[key] ? [{ time: st.variables[key].time, mean: st.regions[id][key].mean }] : []),
+    };
+  }
+
+  async function apiSource() {
+    const [rg, vars] = await Promise.all([load('api/regions'), load('api/variables')]);
+    const q = a => (a ? `?at=${encodeURIComponent(a)}` : '');
+    return {
+      mode: 'api', regions: rg, variables: Object.fromEntries(vars.map(v => [v.key, v])),
+      values: (key, a) => load(`api/map/${encodeURIComponent(key)}${q(a)}`),
+      region: async (id, a) => (await load(`api/regions/${encodeURIComponent(id)}${q(a)}`)).values,
+      history: (id, key) => load(`api/regions/${encodeURIComponent(id)}/history?variable=${encodeURIComponent(key)}`),
+    };
+  }
+
+  // ---- drawing --------------------------------------------------------------------------
   function colorExpr(key) {
     const L = LAYERS[key];
     const input = L.log ? ['ln', ['get', key]] : ['get', key];
@@ -47,48 +79,99 @@
     return ['case', ['has', key], ['interpolate', ['linear'], input, ...stops], 'rgba(110,125,132,.28)'];
   }
 
+  const hasData = k => (src.variables[k]?.times || []).length > 0;
+
   function drawLayers() {
-    $('layers').innerHTML = Object.entries(LAYERS).map(([k, L]) => {
-      const has = !!stats.variables[k]?.time;
-      return `<button type="button" role="radio" id="layer-${k}" data-k="${k}" aria-checked="${k === active}" ${has ? '' : 'disabled title="Not in this data snapshot yet"'}>${L.short}</button>`;
-    }).join('');
+    $('layers').innerHTML = Object.entries(LAYERS).map(([k, L]) =>
+      `<button type="button" role="radio" id="layer-${k}" data-k="${k}" aria-checked="${k === active}" ${hasData(k) ? '' : 'disabled title="No data loaded yet"'}>${L.short}</button>`).join('');
+  }
+
+  // Month picker: every month that has data for any variable. Each layer then shows its
+  // newest data on or before the end of the chosen month.
+  function drawWhen() {
+    const months = [...new Set(Object.values(src.variables).flatMap(v => v.times || []).map(t => t.slice(0, 7)))].sort().reverse();
+    $('when-row').hidden = src.mode === 'static' || months.length < 2;
+    $('when').innerHTML = `<option value="">Newest data</option>` + months.map(m =>
+      `<option value="${m}">${esc(month(m + '-15T00:00:00Z'))}</option>`).join('');
+    $('when').value = at ? at.slice(0, 7) : '';
   }
 
   function drawLegend() {
-    const L = LAYERS[active], v = stats.variables[active];
+    const L = LAYERS[active], v = src.variables[active];
     const pos = x => L.log ? Math.log(x) : x;
     const lo = pos(L.stops[0][0]), hi = pos(L.stops.at(-1)[0]);
     const grad = L.stops.map(([x, c]) => `${c} ${((pos(x) - lo) / (hi - lo) * 100).toFixed(1)}%`).join(',');
     $('legend').innerHTML =
       `<div class="bar" style="background:linear-gradient(90deg,${grad})"></div>
        <div class="ticks">${L.stops.map(([x]) => `<span>${fmt(x, x < 1 && x > -1 && x !== 0 ? (x < 0.1 ? 2 : 1) : 0, L.signed)}</span>`).join('')}</div>
-       <p class="when">${esc(v.label)} in ${esc(v.units)}, ${esc(month(v.time))}. Grey squares have no data (cloud, ice or winter darkness).</p>`;
+       <p class="when">${esc(v.label)} in ${esc(v.units)}, ${esc(month(shown?.time))}. Grey squares have no data (cloud, ice or winter darkness).</p>`;
   }
 
-  function drawDetail() {
+  // History chart for the active variable: one 2px line, a dot per time step, newest
+  // value labelled, hover a dot to read it.
+  function sparkline(points, L, units) {
+    if (points.length < 2) return `<p class="spark-note">History appears here once more than one month is loaded${src.mode === 'static' ? ' (run the API version)' : ''}.</p>`;
+    const W = 300, H = 70, P = 6;
+    const ys = points.map(p => p.mean), lo = Math.min(...ys), hi = Math.max(...ys), span = hi - lo || 1;
+    const x = i => P + i * (W - 2 * P) / (points.length - 1), y = v => H - P - (v - lo) / span * (H - 2 * P);
+    const d = points.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.mean).toFixed(1)}`).join('');
+    const dots = points.map((p, i) => `<circle cx="${x(i).toFixed(1)}" cy="${y(p.mean).toFixed(1)}" r="${i === points.length - 1 ? 4 : 2.5}" data-i="${i}"></circle>
+      <rect x="${(x(i) - (W - 2 * P) / (points.length - 1) / 2).toFixed(1)}" y="0" width="${((W - 2 * P) / (points.length - 1)).toFixed(1)}" height="${H}" data-i="${i}"></rect>`).join('');
+    const last = points.at(-1);
+    return `<div class="spark" data-points='${esc(JSON.stringify(points.map(p => [p.time, p.mean])))}' data-dec="${L.dec}" data-units="${esc(units)}" data-signed="${L.signed ? 1 : ''}">
+      <p class="spark-read">${esc(month(last.time))}: <b>${fmt(last.mean, L.dec, L.signed)} ${esc(units)}</b></p>
+      <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="History over ${points.length} time steps, from ${fmt(lo, L.dec, L.signed)} to ${fmt(hi, L.dec, L.signed)} ${esc(units)}"><path d="${d}"></path>${dots}</svg>
+      <p class="spark-axis"><span>${esc(month(points[0].time))}</span><span>low ${fmt(lo, L.dec, L.signed)} · high ${fmt(hi, L.dec, L.signed)}</span></p></div>`;
+  }
+
+  async function drawDetail() {
     if (!selected) return;
+    const req = ++detailReq; // ignore answers to clicks that were superseded
     const f = regions.features.find(x => x.properties.region_id === selected);
-    const s = stats.regions[selected] || {};
+    const [vals, hist] = await Promise.all([src.region(selected, at), src.history(selected, active)]);
+    if (req !== detailReq) return;
     $('detail').innerHTML = `<h2>${esc(f.properties.name)}</h2>` + Object.entries(LAYERS).map(([k, L]) => {
-      const v = stats.variables[k], m = s[k]?.mean;
-      if (m === undefined) return `<div class="row none${k === active ? ' on' : ''}"><span class="name">${esc(v.label)}</span><span class="val">no data</span></div>`;
-      const range = s[k].min !== undefined ? ` Range in region: ${fmt(s[k].min, L.dec, L.signed)} to ${fmt(s[k].max, L.dec, L.signed)}.` : '';
-      return `<div class="row${k === active ? ' on' : ''}"><span class="name">${esc(v.label)}</span><span class="val">${fmt(m, L.dec, L.signed)} ${esc(v.units)}</span><span class="say">${esc(L.say(m))}${range} ${esc(month(v.time))}.</span></div>`;
+      const v = src.variables[k], s = vals[k], on = k === active ? ' on' : '';
+      if (!s) return `<div class="row none${on}"><span class="name">${esc(v.label)}</span><span class="val">no data</span></div>`;
+      const range = s.min != null ? ` Range in region: ${fmt(s.min, L.dec, L.signed)} to ${fmt(s.max, L.dec, L.signed)}.` : '';
+      return `<div class="row${on}"><span class="name">${esc(v.label)}</span><span class="val">${fmt(s.mean, L.dec, L.signed)} ${esc(v.units)}</span><span class="say">${esc(L.say(s.mean))}${range} ${esc(month(s.time))}.</span></div>` +
+        (k === active ? sparkline(hist, L, v.units) : '');
     }).join('');
   }
 
   function drawSources() {
     const seen = new Map();
-    for (const v of Object.values(stats.variables)) if (v.time) seen.set(v.dataset, v.source);
-    $('sources').innerHTML = 'Data: ' + [...seen].map(([id, src]) =>
-      `<a href="https://coastwatch.pfeg.noaa.gov/erddap/griddap/${encodeURIComponent(id)}.html">${esc(src)}</a>`).join(' · ') +
-      '. Surface values averaged over each region; land and cloud gaps left out. Coastlines: Natural Earth.';
+    for (const v of Object.values(src.variables)) if (v.times?.length) seen.set(v.dataset, v.source);
+    $('sources').innerHTML = 'Data: ' + [...seen].map(([id, s]) =>
+      `<a href="https://coastwatch.pfeg.noaa.gov/erddap/griddap/${encodeURIComponent(id)}.html">${esc(s)}</a>`).join(' · ') +
+      `. Surface values averaged over each region; land and cloud gaps left out. Coastlines: Natural Earth. Mode: ${src.mode === 'api' ? 'live API' : 'static snapshot'}.`;
+  }
+
+  // Fetch the active layer's numbers and paint them onto the region features.
+  async function paint() {
+    const key = active;
+    try { shown = await src.values(key, at); }
+    catch { shown = { time: null, values: {} }; }
+    if (key !== active) return;
+    for (const f of regions.features) {
+      for (const k in LAYERS) delete f.properties[k];
+      const v = shown.values[f.properties.region_id];
+      if (v != null) f.properties[key] = v;
+    }
+    map.getSource('regions').setData(regions);
+    map.setPaintProperty('regions-fill', 'fill-color', colorExpr(key));
+    drawLegend();
   }
 
   function setActive(k) {
     active = k;
-    map.setPaintProperty('regions-fill', 'fill-color', colorExpr(k));
-    drawLayers(); drawLegend(); drawDetail();
+    drawLayers(); paint(); drawDetail();
+  }
+
+  function setAt(m) {
+    // End of the chosen month, so "on or before" includes the whole month.
+    at = m ? new Date(Date.UTC(+m.slice(0, 4), +m.slice(5, 7), 0, 23, 59, 59)).toISOString() : '';
+    paint(); drawDetail();
   }
 
   function mapColors() {
@@ -107,20 +190,11 @@
     map.setPaintProperty('regions-hi', 'line-color', ['case', ['boolean', ['feature-state', 'selected'], false], '#d6127e', c.ink]);
   }
 
-  async function load(path) {
-    const r = await fetch(path);
-    if (!r.ok) throw new Error(`${path}: ${r.status}`);
-    return r.json();
-  }
-
   async function start() {
-    const [rg, st, land] = await Promise.all(['data/regions.geojson', 'data/region_stats.json', 'data/land.geojson'].map(load));
-    regions = rg; stats = st;
-    // Copy each region's means onto its feature so MapLibre can colour by them.
-    for (const f of regions.features) {
-      const s = stats.regions[f.properties.region_id] || {};
-      for (const k in s) f.properties[k] = s[k].mean;
-    }
+    // Use the API if this page is being served by it; otherwise fall back to static files.
+    src = await fetch('api/health').then(r => (r.ok ? apiSource() : staticSource())).catch(() => staticSource());
+    regions = src.regions;
+    const land = await load('data/land.geojson');
     const c = mapColors();
     map = new maplibregl.Map({
       container: 'map',
@@ -167,7 +241,7 @@
       map.setFeatureState({ source: 'regions', id: f.id }, { selected: true });
       drawDetail();
     });
-    map.on('load', () => { $('status').textContent = ''; });
+    map.on('load', () => { $('status').textContent = ''; paint(); });
 
     $('layers').addEventListener('click', e => {
       const b = e.target.closest('button[data-k]');
@@ -175,14 +249,24 @@
     });
     $('layers').addEventListener('keydown', e => {
       if (!['ArrowRight', 'ArrowLeft'].includes(e.key)) return;
-      const keys = Object.keys(LAYERS).filter(k => stats.variables[k]?.time);
+      const keys = Object.keys(LAYERS).filter(hasData);
       const i = keys.indexOf(active), n = keys[(i + (e.key === 'ArrowRight' ? 1 : keys.length - 1)) % keys.length];
       setActive(n); $(`layer-${n}`).focus();
     });
     new MutationObserver(() => map.isStyleLoaded() && restyle()).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
     matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => map.isStyleLoaded() && restyle());
 
-    drawLayers(); drawLegend(); drawSources();
+    $('when').addEventListener('change', e => setAt(e.target.value));
+    $('detail').addEventListener('pointerover', e => {
+      const i = e.target.dataset?.i, box = e.target.closest('.spark');
+      if (i === undefined || !box) return;
+      const [t, v] = JSON.parse(box.dataset.points)[i];
+      box.querySelector('.spark-read').innerHTML = `${esc(month(t))}: <b>${fmt(v, +box.dataset.dec, !!box.dataset.signed)} ${esc(box.dataset.units)}</b>`;
+      box.querySelectorAll('circle').forEach(c => c.classList.toggle('hot', c.dataset.i === i));
+    });
+
+    if (!hasData(active)) active = Object.keys(LAYERS).find(hasData) || active;
+    drawLayers(); drawWhen(); drawSources();
   }
 
   start().catch(err => { $('status').textContent = 'Could not load the map data: ' + err.message; });

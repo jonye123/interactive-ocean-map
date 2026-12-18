@@ -1,7 +1,8 @@
 """Build the map's regions: a 5° grid over the Pacific, written as GeoJSON.
 
-Run:  python pipeline/regions.py
-Out:  web/data/regions.geojson
+Run:  python pipeline/regions.py           (GeoJSON file only)
+      python pipeline/regions.py --db      (also load into the database)
+Out:  web/data/regions.geojson, and the `regions` table with --db
 
 Each region gets a stable id like "g5_-10_200" (grid size, south edge, west
 edge). The rest of the system only ever refers to regions by this id, so the
@@ -10,9 +11,12 @@ touching the map or the stats format.
 """
 import json
 import math
+import sys
 from pathlib import Path
 
 from config import CELL_DEG, LAT_MAX, LAT_MIN, LON_MAX, LON_MIN, PACIFIC_OUTLINE
+
+SCHEME = f"grid{int(CELL_DEG)}"
 
 OUT = Path(__file__).resolve().parent.parent / "web" / "data" / "regions.geojson"
 
@@ -88,3 +92,10 @@ if __name__ == "__main__":
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(fc, separators=(",", ":")))
     print(f"wrote {len(fc['features'])} regions to {OUT}")
+    if "--db" in sys.argv:
+        import db
+        from config import VARIABLES
+        with db.connect() as conn:
+            n = db.upsert_regions(conn, fc, SCHEME)
+            db.upsert_variables(conn, VARIABLES)
+        print(f"loaded {n} regions and {len(VARIABLES)} variables into the database")

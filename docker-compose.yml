@@ -1,0 +1,32 @@
+# Runs the database and the API. Start with:  docker compose up -d
+# Then open http://localhost:8000 (map) or http://localhost:8000/docs (API docs).
+services:
+  db:
+    image: postgis/postgis:16-3.4
+    environment:
+      POSTGRES_USER: ocean
+      POSTGRES_PASSWORD: ocean   # local development only
+      POSTGRES_DB: ocean
+    ports:
+      - "5432:5432"              # so the pipeline on your machine can reach it
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ocean"]
+      interval: 3s
+      retries: 20
+
+  api:
+    build: { context: ., dockerfile: api/Dockerfile }
+    environment:
+      DATABASE_URL: postgresql://ocean:ocean@db:5432/ocean
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./web:/app/web:ro         # edit the page without rebuilding
+    depends_on:
+      db: { condition: service_healthy }
+
+volumes:
+  dbdata:
