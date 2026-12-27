@@ -84,7 +84,11 @@
       mode: 'api', regions: rg, variables: Object.fromEntries(vars.map(v => [v.key, v])),
       values: (key, a) => load(`api/map/${encodeURIComponent(key)}${q(a)}`),
       region: async (id, a) => (await load(`api/regions/${encodeURIComponent(id)}${q(a)}`)).values,
-      history: (id, key) => load(`api/regions/${encodeURIComponent(id)}/history?variable=${encodeURIComponent(key)}`),
+      // Some sources publish every few days and are refreshed nightly. The chart is monthly,
+      // so keep the last point of each month (rows arrive oldest first).
+      history: async (id, key) => [...new Map((await load(`api/regions/${encodeURIComponent(id)}/history?variable=${encodeURIComponent(key)}`))
+        .map(p => [p.time.slice(0, 7), p])).values()],
+      status: () => load('api/status'),
     };
   }
 
@@ -165,6 +169,20 @@
       : `https://coastwatch.pfeg.noaa.gov/erddap/griddap/${encodeURIComponent(id)}.html`;
     $('sources').innerHTML = 'Data: ' + [...seen].map(([s, id]) => `<a href="${link(id)}">${esc(s)}</a>`).join(' · ') +
       `. Surface values averaged over each region; land and cloud gaps left out. Coastlines: Natural Earth. Mode: ${src.mode === 'api' ? 'live API' : 'static snapshot'}.`;
+  }
+
+  // One line saying how fresh the data is, or which layers have stopped refreshing.
+  async function drawFreshness() {
+    if (!src.status) return;
+    const { variables } = await src.status();
+    const late = Object.keys(variables).filter(k => variables[k].stale);
+    const oldest = Object.values(variables).map(v => v.last_success).filter(Boolean).sort()[0];
+    const names = late.map(k => LAYERS[k]?.short || k).join(', ');
+    $('freshness').classList.toggle('late', late.length > 0);
+    $('freshness').textContent = late.length
+      ? `Not refreshed in the last 2 days: ${names}. The map shows the newest data it has.`
+      : `Last checked for new data ${new Date(oldest).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}.`;
+    $('freshness').hidden = false;
   }
 
   // Fetch the active layer's numbers and paint them onto the region features.
@@ -287,6 +305,7 @@
 
     if (!hasData(active)) active = Object.keys(LAYERS).find(hasData) || active;
     drawLayers(); drawWhen(); drawSources();
+    drawFreshness().catch(() => {}); // nice to have; the map works without it
   }
 
   start().catch(err => { $('status').textContent = 'Could not load the map data: ' + err.message; });

@@ -49,4 +49,4 @@ def test_minus_180_datasets_are_requested_in_two_pieces():
 
 
 def test_mid_months_walks_back_across_a_year_boundary():
-    assert list(ingest.mid_months(date(2026, 2, 1), 3)) == ["2026-02-15", "2026-01-15", "2025-12-15"]
+    assert list(ingest.mid_months(date(2026, 2, 1), 3)) == ["2026-02-14", "2026-01-14", "2025-12-14"]

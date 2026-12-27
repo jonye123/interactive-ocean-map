@@ -3,6 +3,7 @@
 services:
   db:
     image: postgis/postgis:16-3.4
+    restart: unless-stopped      # come back when Docker restarts, so the nightly job finds it
     environment:
       POSTGRES_USER: ocean
       POSTGRES_PASSWORD: ocean   # local development only
@@ -19,6 +20,7 @@ services:
 
   api:
     build: { context: ., dockerfile: api/Dockerfile }
+    restart: unless-stopped
     environment:
       DATABASE_URL: postgresql://ocean:ocean@db:5432/ocean
     ports:

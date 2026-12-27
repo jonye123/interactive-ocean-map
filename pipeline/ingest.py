@@ -92,10 +92,15 @@ def summarise(samples, valid_ids):
 
 
 def mid_months(end, count):
-    """The 15th of `count` months ending at `end` (a date), newest first."""
+    """The 14th of `count` months ending at `end` (a date), newest first.
+
+    Sources answer with the time step *nearest* to the date. Some stamp a month on its 1st,
+    and 15 February is exactly as close to 1 March as to 1 February, so the 15th could
+    silently return March. The 14th is always closer to its own month.
+    """
     y, m = end.year, end.month
     for _ in range(count):
-        yield date(y, m, 15).isoformat()
+        yield date(y, m, 14).isoformat()
         y, m = (y, m - 1) if m > 1 else (y - 1, 12)
 
 
@@ -120,7 +125,7 @@ def main(argv=None):
     keys = args.variables.split(",") if args.variables else list(VARIABLES)
     if args.month:
         y, m = map(int, args.month.split("-"))
-        whens = [date(y, m, 15).isoformat()]
+        whens = [date(y, m, 14).isoformat()]
     else:
         whens = ["last"]
         if args.months_back:

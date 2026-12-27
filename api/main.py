@@ -60,6 +60,29 @@ def health():
     return {"ok": True}
 
 
+# Refreshes run daily, so two days without a success means at least one full miss.
+STALE_AFTER_HOURS = 48
+
+
+@app.get("/api/status")
+def status(response: Response):
+    """When was each variable last refreshed, and is any of them overdue?
+
+    This checks for the *absence of success*, not the presence of errors: a job that never
+    started leaves no error behind, but it does leave an old timestamp.
+    """
+    rows = query("""
+        select v.key, max(r.finished_at) as last_success,
+               coalesce(max(r.finished_at) < now() - make_interval(hours => %s), true) as stale
+        from variables v left join ingest_runs r
+          on r.variable = v.key and r.requested = 'last' and r.status = 'ok'
+        group by v.key order by v.key
+    """, (STALE_AFTER_HOURS,))
+    response.headers["Cache-Control"] = "no-store"   # a cached "all fine" would defeat the point
+    return {"ok": bool(rows) and not any(r["stale"] for r in rows),
+            "variables": {r["key"]: {"last_success": iso(r["last_success"]), "stale": r["stale"]} for r in rows}}
+
+
 @app.get("/api/variables")
 def variables(response: Response):
     """Every variable, with the time steps that have data (newest first)."""
