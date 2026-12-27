@@ -1,6 +1,6 @@
 # Interactive Ocean Map
 
-An interactive map of the Pacific Ocean. Click a region to see its surface water conditions,
+An interactive map of the world's oceans. Click a region to see its surface water conditions,
 and how they have changed month by month:
 
 | Layer | What it tells you | Source (via NOAA CoastWatch ERDDAP) |
@@ -36,7 +36,7 @@ pip install -r pipeline/requirements.txt
 copernicusmarine login      # asks for your Copernicus username and password, saves them in ~/.copernicusmarine
 
 # 3. Load the region grid, then data
-python pipeline/regions.py --db             # 664 regions into the database
+python pipeline/regions.py --db             # 1,950 regions into the database
 python pipeline/ingest.py --months-back 12  # newest month + 12 months of history from NOAA
 #   (no internet / NOAA down? load the committed snapshot instead:
 #    python pipeline/load_snapshot.py)
@@ -60,6 +60,20 @@ docker compose exec db psql -U ocean -c "select variable, requested, data_time, 
 
 The ERDDAP server is sometimes slow or answers 503. Failed steps are logged and skipped; run the
 same command again later and it will fill the gaps.
+
+## Update an existing copy
+
+After pulling new code, rebuild the API and run the nightly job once by hand:
+
+```bash
+git pull
+docker compose up -d --build
+python pipeline/nightly.py
+```
+
+The job brings the database up to date first, then downloads whatever is missing. Coming from the Pacific-only
+version, that means 13 months of worldwide data for every layer, so the first run takes much longer than usual.
+It is safe to stop and restart. Your existing history stays.
 
 ## Refresh it every night (macOS)
 
@@ -104,7 +118,7 @@ GitHub Actions runs both on every push.
 ```
 db/schema.sql          tables: regions, variables, region_stats, ingest_runs
 pipeline/
-  config.py            what we measure: datasets, variables, the Pacific outline, grid size
+  config.py            what we measure: datasets, variables, grid size
   regions.py           builds the region grid; --db loads it
   ingest.py            downloads, summarises per region, upserts into region_stats
   nightly.py           the unattended job: retries, gap filling, locking, failure report
@@ -122,7 +136,11 @@ docker-compose.yml     PostGIS + API
 
 ## Assumptions to revisit
 
-- **Regions are 5° squares.** The database has a `scheme` column so H3 hexagons or ocean provinces can sit
+- **The grid stops at 85°N**, because web maps can't draw the last 5° around the pole. Lakes and the Caspian Sea are
+  left out. Squares with only a sliver of coast can be missed, since sea is checked every 0.5°.
+- **Polar gaps are real.** Satellites can't see through sea ice or winter darkness. The Copernicus model layers can.
+- **Regions are 5° squares.** They are equal in degrees, not in area: a square at 60°N covers half the area of one
+  at the equator. H3 hexagons would fix that. The database has a `scheme` column so H3 hexagons or ocean provinces can sit
   alongside later.
 - **Surface only.** No depth profiles yet.
 - **Salinity is a 3-day snapshot** near the middle of each month, not a monthly mean.

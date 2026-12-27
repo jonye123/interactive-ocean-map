@@ -33,7 +33,7 @@ idea from the design doc.
 ## The antimeridian problem
 
 The Pacific straddles 180° longitude, where -180 and +180 meet. Most tools assume -180..180, which would cut
-the ocean in half. We use 0..360 longitudes for regions (so the Pacific is one continuous range, 120 to 290),
+the ocean in half. We use 0..360 longitudes for regions, so no region straddles the line,
 and make coastline outlines continuous too. If you see stripes across the map later, this is the usual
 culprit.
 
@@ -77,8 +77,9 @@ to regions in phases 4–5. The API also builds the regions GeoJSON inside the d
 **A connection pool.** Opening a database connection costs a network round trip plus authentication.
 The API keeps a pool of open connections and lends them out per request.
 
-**Caching hints.** Regions get `Cache-Control: max-age=86400`, stats `3600`. Data changes at most once
-per ingest, so browsers (and later a CDN) can skip asking. That is the cheapest performance win there is.
+**Caching hints.** Stats get `Cache-Control: max-age=300`, so browsers (and later a CDN) can skip asking for five
+minutes. That is the cheapest performance win there is. Regions use an ETag instead; see "From one ocean to all
+of them" below.
 
 **One seam in the front end.** `app.js` talks to a tiny "data source" interface with two implementations:
 API and static files. The page works in both modes, which also means the static preview keeps working.
@@ -99,9 +100,9 @@ Try them all at `http://localhost:8000/docs`; FastAPI generates that page from t
 
 ### Deliberately not done yet
 
-- **Migrations.** `db/schema.sql` is applied once. When the schema starts changing, a migration tool
-  (Alembic) will track versions.
-- **Vector tiles.** 664 regions as GeoJSON is ~160 KB; fine. Finer regions will need tiles.
+- **A migration tool.** `db/schema.sql` only adds things and is safe to re-run, so the pipeline just re-applies it.
+  Renaming or reshaping a table will need a tool that tracks versions (Alembic).
+- **Vector tiles.** 1,950 regions as GeoJSON is ~480 KB, or ~40 KB compressed; fine. Finer regions will need tiles.
 - **Auth and rate limits.** Read-only public data; not needed until it's online.
 
 ## Adding Copernicus: two sources, one interface
@@ -157,6 +158,36 @@ connection closes, even after a crash. A lock file could be left behind and bloc
 **Detect silence, not only errors.** The nasty failure is the job that never started: no error is logged
 because nothing ran. So `/api/status` asks "when did this last *succeed*?" and calls 48 hours without success
 overdue. The nightly job can't report its own absence; the API, which runs separately, can.
+
+## From one ocean to all of them
+
+The map started with the Pacific and grew to every ocean. The interesting part is what did *not* change: the
+tables, the queries and the region ids. `g5_0_200` is the same square it always was, so old history still fits.
+What did change shows how systems grow:
+
+**Ask the data what is sea.** A hand-drawn Pacific outline doesn't scale to the world. `regions.py` now keeps every
+square that has some sea in it, according to the coastline file the map draws. Checking 250,000 points against
+thousands of coast segments one by one would be slow, so it sweeps line by line (a *scanline fill*): find where one
+line of latitude crosses a coast, and everything between two crossings is all land or all sea.
+
+**Ask for positions, not coordinates.** Datasets disagree on longitude (0..360 or -180..180) and on which way latitude
+runs. The old code had a setting per dataset for both. For the whole globe we can ask for "first to last, every
+20th", which means the same thing everywhere. Two settings and a special case disappeared.
+
+**A backfill has to know what "done" means.** The nightly job used to skip a month that had any rows. After
+the map grew, every old month had rows, just only Pacific ones, so the other oceans would have stayed empty forever with no
+error. Now each region records when it was added (`regions.added_at`), and a fetch counts only if it started
+after the newest region appeared. Any future change of the grid triggers its own backfill, once.
+
+**Let the job upgrade the database.** The nightly job applies the schema and the region list before downloading. Both are
+safe to repeat, so there is no separate upgrade step to forget.
+
+**Check instead of guessing a lifetime.** Browsers used to keep the region shapes for a day, so after an upgrade
+you could see the old map until tomorrow. Now the API sends a fingerprint of the content (an *ETag*). The browser asks
+"still this one?" and gets a tiny "304 Not Modified" or the new shapes.
+
+**Every flat map lies somewhere.** Web Mercator stretches the polar seas enormously, so the map has a globe button. The
+flat view starts at 20°E, through Africa, which keeps every ocean but the Arctic and Southern in one piece.
 
 ## Choices so far
 

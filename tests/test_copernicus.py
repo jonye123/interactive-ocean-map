@@ -23,13 +23,13 @@ def fake_dataset():
 def test_slice_and_samples(monkeypatch):
     monkeypatch.setattr(copernicus.copernicusmarine, "open_dataset", lambda **kw: fake_dataset())
     cfg = VARIABLES["oxygen"]
-    da = copernicus.open_slice(cfg, "last", -180, -70)
+    da = copernicus.open_slice(cfg, "last")
     assert da.sizes == {"latitude": 4, "longitude": 4}           # every 4th point
     samples = list(copernicus.samples_from(da))
     assert samples[0][0] == "2026-11-16T00:00:00Z"
     assert all(200 <= s[2] < 204 for s in samples)                # longitudes now 0..360
     assert len(samples) == 12                                     # NaN column dropped
-    older = copernicus.open_slice(cfg, "2026-10-10", -180, -70)
+    older = copernicus.open_slice(cfg, "2026-10-10")
     assert str(older["time"].values).startswith("2026-10-16")    # nearest month
 
 
@@ -51,6 +51,6 @@ def test_elevation_axis_and_extra_length_one_dims(monkeypatch):
     ds = fake_dataset().rename({"depth": "elevation"}).assign_coords(elevation=[-0.494])
     ds = ds.expand_dims(member=[0])  # an extra length-1 dimension must not break reading
     monkeypatch.setattr(copernicus.copernicusmarine, "open_dataset", lambda **kw: ds)
-    da = copernicus.open_slice(VARIABLES["ph"] | {"var": "o2"}, "last", -180, -70)
+    da = copernicus.open_slice(VARIABLES["ph"] | {"var": "o2"}, "last")
     assert set(da.dims) == {"latitude", "longitude"}
     assert len(list(copernicus.samples_from(da))) == 12

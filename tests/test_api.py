@@ -56,9 +56,11 @@ def test_variables_list_available_times(client):
 
 def test_regions_geojson(client):
     r = client.get("/api/regions")
-    assert r.headers["cache-control"].startswith("public")
+    assert r.headers["cache-control"] == "no-cache"
+    same = client.get("/api/regions", headers={"If-None-Match": r.headers["etag"]})
+    assert same.status_code == 304 and not same.content   # nothing changed: nothing re-sent
     fc = r.json()
-    assert fc["type"] == "FeatureCollection" and len(fc["features"]) > 500
+    assert fc["type"] == "FeatureCollection" and len(fc["features"]) > 1500
     assert {"region_id", "name"} <= fc["features"][0]["properties"].keys()
 
 
@@ -83,7 +85,7 @@ def test_region_detail_and_history(client):
 def test_point_lookup_crosses_the_antimeridian(client):
     # 157.5°W is stored as 202.5°E; the API accepts either.
     assert client.get("/api/regions/at", params={"lon": -157.5, "lat": 2.5}).json()["region_id"] == "g5_0_200"
-    assert client.get("/api/regions/at", params={"lon": 0, "lat": 45}).status_code == 404
+    assert client.get("/api/regions/at", params={"lon": 12, "lat": 22}).status_code == 404   # Sahara
 
 
 def test_ingest_logs_success_and_failure(client, monkeypatch):

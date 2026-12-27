@@ -7,14 +7,21 @@ or repeated nightly run never creates duplicates.
 import json
 import os
 from contextlib import contextmanager
+from pathlib import Path
 
 import psycopg
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://ocean:ocean@localhost:5432/ocean")
+SCHEMA = Path(__file__).resolve().parent.parent / "db" / "schema.sql"
 
 
 def connect():
     return psycopg.connect(DATABASE_URL)
+
+
+def apply_schema(conn):
+    """Bring the database up to date with db/schema.sql. Does nothing if it already is."""
+    conn.execute(SCHEMA.read_text())
 
 
 def upsert_regions(conn, feature_collection, scheme):

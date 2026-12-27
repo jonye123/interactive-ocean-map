@@ -1,7 +1,7 @@
 -- Database schema for the ocean map (PostgreSQL + PostGIS).
 -- Docker runs this once, the first time the database volume is created.
--- Every statement is safe to run again ("if not exists"), so you can also apply it by hand:
---   psql "$DATABASE_URL" -f db/schema.sql
+-- Every statement is safe to run again ("if not exists"), and the pipeline does so before it
+-- loads regions. That is how an existing database picks up changes made here.
 
 create extension if not exists postgis;
 
@@ -13,6 +13,9 @@ create table if not exists regions (
     name       text not null,
     geom       geometry(MultiPolygon, 4326) not null
 );
+-- When a region first appeared. Data fetched before then can't include it, so the nightly
+-- job fetches those months again. (Added later, hence "alter": it upgrades old databases.)
+alter table regions add column if not exists added_at timestamptz not null default now();
 -- A spatial index makes "which region contains this point?" fast.
 create index if not exists regions_geom_idx on regions using gist (geom);
 
