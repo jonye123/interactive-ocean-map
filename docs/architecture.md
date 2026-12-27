@@ -104,11 +104,29 @@ Try them all at `http://localhost:8000/docs`; FastAPI generates that page from t
 - **Vector tiles.** 664 regions as GeoJSON is ~160 KB; fine. Finer regions will need tiles.
 - **Auth and rate limits.** Read-only public data; not needed until it's online.
 
+## Adding Copernicus: two sources, one interface
+
+`ingest.fetch(cfg, when)` hides where data comes from. ERDDAP variables go to `fetch_erddap` (build a URL,
+read JSON); Copernicus variables go to `copernicus.fetch` (open a lazy xarray dataset, slice, read). Both
+yield the same `(time, lat, lon, value)` tuples, so summarising, upserting, logging, the API and the map
+didn't change at all. That is the *adapter* pattern: when you add a third source (Argo floats, reef
+surveys), you write one new adapter and nothing downstream moves.
+
+Other choices worth noticing:
+- **Credentials live outside the code.** The toolbox reads `~/.copernicusmarine` (or environment variables
+  on a server). The repo never sees a password, and a deployed job gets its own credentials the same way.
+- **Fail fast in unattended jobs.** Without a login the toolbox would stop and wait for typing, hanging a
+  nightly run forever. `require_login()` turns that into an immediate, logged error.
+- **Lazy loading.** Slicing the xarray dataset only describes the request; bytes move when `.values` is read,
+  after we have cut it down to one month, one depth and every 4th point.
+- **Observations vs models.** Satellites measure but have gaps; models fill gaps but estimate. The map labels
+  model layers so a reader knows which is which.
+
 ## Choices so far
 
 | Piece | Phase 0 | Phase 1 (now) | Likely next |
 |---|---|---|---|
-| Data access | ERDDAP griddap URLs | same, plus a chosen month | Copernicus Marine for O2, pH, nutrients |
+| Data access | ERDDAP griddap URLs | + chosen month, + Copernicus Marine (O2, pH, nutrients) | depth levels, Argo floats |
 | Storage | JSON file | PostGIS, history kept | partitions by year if it grows large |
 | API | none | FastAPI, read-only | add caching layer / CDN when deployed |
 | Map | MapLibre + GeoJSON | same, month picker + history chart | vector tiles (PMTiles) for finer regions |

@@ -29,6 +29,23 @@
       short: 'Salinity', dec: 2, stops: [[32, '#5aa36b'], [33.5, '#9fd3c7'], [34.5, '#f4f1de'], [35.5, '#e9a86b'], [36.5, '#b5482e']],
       say: v => v < 33 ? 'Fresher than usual seawater: rain, rivers or melting ice.' : v > 36 ? 'Saltier than usual: strong evaporation.' : 'Typical open-ocean salinity.',
     },
+    // From the Copernicus model (estimates, monthly).
+    oxygen: {
+      short: 'Oxygen', dec: 0, stops: [[180, '#2a1a4f'], [220, '#34589c'], [260, '#3f93b5'], [300, '#7fcab8'], [340, '#c9ead2']],
+      say: v => v < 180 ? 'Lower oxygen than usual for surface water.' : v < 250 ? 'Normal for warm water. Warm water holds less dissolved oxygen than cold water.' : 'Well oxygenated, typical of cold water.',
+    },
+    ph: {
+      short: 'pH', dec: 3, stops: [[7.95, '#b5482e'], [8.0, '#e9a86b'], [8.05, '#f4f1de'], [8.1, '#7fc6b5'], [8.15, '#2d7fb8']],
+      say: v => v < 8.0 ? 'More acidic than the open-ocean average, often from upwelled CO₂-rich water. Lower pH makes shell and reef building harder.' : v > 8.1 ? 'Less acidic than the open-ocean average.' : 'Typical surface pH today, about 8.05 (it was near 8.2 before industrial times).',
+    },
+    nitrate: {
+      short: 'Nitrate', dec: 2, log: true, stops: [[0.01, '#1d3c7a'], [0.1, '#3f87a6'], [1, '#7cbf7a'], [5, '#d7c440'], [20, '#8a5a1b']],
+      say: v => v < 0.1 ? 'Almost none: nutrient-starved water where little can grow.' : v < 5 ? 'Some nitrate available for plankton.' : 'Nutrient-rich water, usually from upwelling or mixing with deep water.',
+    },
+    phosphate: {
+      short: 'Phosphate', dec: 2, log: true, stops: [[0.02, '#1d3c7a'], [0.1, '#3f87a6'], [0.3, '#7cbf7a'], [0.8, '#d7c440'], [2, '#8a5a1b']],
+      say: v => v < 0.1 ? 'Very little phosphate: nutrient-poor water.' : v < 0.8 ? 'Moderate phosphate.' : 'Phosphate-rich water, usually from upwelling or mixing with deep water.',
+    },
   };
 
   const $ = id => document.getElementById(id);
@@ -104,7 +121,7 @@
     $('legend').innerHTML =
       `<div class="bar" style="background:linear-gradient(90deg,${grad})"></div>
        <div class="ticks">${L.stops.map(([x]) => `<span>${fmt(x, x < 1 && x > -1 && x !== 0 ? (x < 0.1 ? 2 : 1) : 0, L.signed)}</span>`).join('')}</div>
-       <p class="when">${esc(v.label)} in ${esc(v.units)}, ${esc(month(shown?.time))}. Grey squares have no data (cloud, ice or winter darkness).</p>`;
+       <p class="when">${esc(v.label)}${v.units ? ' in ' + esc(v.units) : ''}, ${esc(month(shown?.time))}${v.dataset?.startsWith('cmems_') ? ' (model estimate). Grey squares have no data.' : '. Grey squares have no data (cloud, ice or winter darkness).'}</p>`;
   }
 
   // History chart for the active variable: one 2px line, a dot per time step, newest
@@ -130,7 +147,7 @@
     const f = regions.features.find(x => x.properties.region_id === selected);
     const [vals, hist] = await Promise.all([src.region(selected, at), src.history(selected, active)]);
     if (req !== detailReq) return;
-    $('detail').innerHTML = `<h2>${esc(f.properties.name)}</h2>` + Object.entries(LAYERS).map(([k, L]) => {
+    $('detail').innerHTML = `<h2>${esc(f.properties.name)}</h2>` + Object.entries(LAYERS).filter(([k]) => src.variables[k]).map(([k, L]) => {
       const v = src.variables[k], s = vals[k], on = k === active ? ' on' : '';
       if (!s) return `<div class="row none${on}"><span class="name">${esc(v.label)}</span><span class="val">no data</span></div>`;
       const range = s.min != null ? ` Range in region: ${fmt(s.min, L.dec, L.signed)} to ${fmt(s.max, L.dec, L.signed)}.` : '';
@@ -141,9 +158,11 @@
 
   function drawSources() {
     const seen = new Map();
-    for (const v of Object.values(src.variables)) if (v.times?.length) seen.set(v.dataset, v.source);
-    $('sources').innerHTML = 'Data: ' + [...seen].map(([id, s]) =>
-      `<a href="https://coastwatch.pfeg.noaa.gov/erddap/griddap/${encodeURIComponent(id)}.html">${esc(s)}</a>`).join(' · ') +
+    for (const v of Object.values(src.variables)) if (v.times?.length) seen.set(v.source, v.dataset);
+    const link = id => id.startsWith('cmems_')
+      ? 'https://data.marine.copernicus.eu/product/GLOBAL_ANALYSISFORECAST_BGC_001_028/description'
+      : `https://coastwatch.pfeg.noaa.gov/erddap/griddap/${encodeURIComponent(id)}.html`;
+    $('sources').innerHTML = 'Data: ' + [...seen].map(([s, id]) => `<a href="${link(id)}">${esc(s)}</a>`).join(' · ') +
       `. Surface values averaged over each region; land and cloud gaps left out. Coastlines: Natural Earth. Mode: ${src.mode === 'api' ? 'live API' : 'static snapshot'}.`;
   }
 
@@ -204,7 +223,7 @@
         version: 8,
         sources: {
           land: { type: 'geojson', data: land, attribution: 'Natural Earth' },
-          regions: { type: 'geojson', data: regions, attribution: 'NOAA CoastWatch ERDDAP' },
+          regions: { type: 'geojson', data: regions, attribution: 'NOAA CoastWatch ERDDAP · E.U. Copernicus Marine Service Information' },
         },
         layers: [
           { id: 'sea', type: 'background', paint: { 'background-color': c.sea } },

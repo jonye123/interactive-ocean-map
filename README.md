@@ -11,6 +11,15 @@ and how they have changed month by month:
 | Water clarity (Kd490) | How quickly sunlight fades with depth | NOAA S-NPP VIIRS, monthly |
 | Sea surface salinity | Fresher (rain, rivers, ice) or saltier (evaporation) | ESA SMOS, 3-day |
 
+| Layer | What it tells you | Source (Copernicus Marine model, free login) |
+|---|---|---|
+| Dissolved oxygen | How much oxygen marine life has to breathe | global biogeochemistry model, monthly |
+| pH | Acidity; lower pH makes shell and reef building harder | same |
+| Nitrate, phosphate | Nutrients that limit plankton growth | same |
+
+The second group comes from a computer model, not a satellite: it has no cloud gaps and covers chemistry
+satellites can't see, but the values are estimates. The model keeps a rolling two-year window.
+
 **Where we are:** phase 1 of the plan, a PostGIS database and a FastAPI service, keeping history.
 See [docs/architecture.md](docs/architecture.md) for how it fits together and why.
 
@@ -22,8 +31,9 @@ You need Docker Desktop and Python 3.10+.
 # 1. Start the database and the API (first run downloads the PostGIS image)
 docker compose up -d
 
-# 2. Install the pipeline's two libraries on your machine
+# 2. Install the pipeline's libraries on your machine, and log in to Copernicus once
 pip install -r pipeline/requirements.txt
+copernicusmarine login      # asks for your Copernicus username and password, saves them in ~/.copernicusmarine
 
 # 3. Load the region grid, then data
 python pipeline/regions.py --db             # 664 regions into the database
@@ -77,7 +87,8 @@ db/schema.sql          tables: regions, variables, region_stats, ingest_runs
 pipeline/
   config.py            what we measure: datasets, variables, the Pacific outline, grid size
   regions.py           builds the region grid; --db loads it
-  ingest.py            downloads from NOAA, summarises per region, upserts into region_stats
+  ingest.py            downloads, summarises per region, upserts into region_stats
+  copernicus.py        the Copernicus Marine source (oxygen, pH, nutrients)
   load_snapshot.py     loads web/data/region_stats.json into the database (offline start)
   export_static.py     writes the newest numbers back out to web/data/ for static mode
   db.py                upserts and the ingest_runs log
@@ -93,6 +104,10 @@ docker-compose.yml     PostGIS + API
   alongside later.
 - **Surface only.** No depth profiles yet.
 - **Salinity is a 3-day snapshot** near the middle of each month, not a monthly mean.
-- **No login-required data yet.** Oxygen, pH and nutrients come from Copernicus Marine, which needs a free account.
+- **Copernicus values are model estimates** for the top layer (~0.5 m). Oxygen-poor zones sit deeper (200–1000 m);
+  a depth option is a natural next step.
 
-Coastlines: Natural Earth (public domain). Map rendering: MapLibre GL JS.
+Your Copernicus password stays in `~/.copernicusmarine` on your machine and never goes in the repo.
+Ingest checks for it first and fails fast with a clear message instead of waiting for a typed password.
+
+Coastlines: Natural Earth (public domain). Chemistry: E.U. Copernicus Marine Service Information. Map rendering: MapLibre GL JS.

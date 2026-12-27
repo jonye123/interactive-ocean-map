@@ -1,10 +1,13 @@
-"""Download surface data from NOAA ERDDAP, summarise it per region, save to the database.
+"""Download surface data, summarise it per region, save to the database.
 
 Run (database must be up and regions loaded, see README):
     python pipeline/ingest.py                    # newest time step of every variable
     python pipeline/ingest.py --months-back 12   # also backfill the 12 months before that
     python pipeline/ingest.py --month 2026-06    # one specific month
     python pipeline/ingest.py --variables sst,salinity
+
+Sources: NOAA ERDDAP (no login) for satellite data, and Copernicus Marine (free login, see
+copernicus.py) for model chemistry: oxygen, pH, nitrate, phosphate.
 
 This is the "batch job" in the system design: it does the slow, heavy work (downloading
 satellite grids) ahead of time, so the API only reads small precomputed rows.
@@ -46,7 +49,14 @@ def griddap_url(cfg, lon0, lon1, when="last"):
 
 
 def fetch(cfg, when="last"):
-    """Yield (time, lat, lon360, value) for every non-null sample."""
+    """Yield (time, lat, lon360, value) for every non-null sample, from the right source."""
+    if cfg.get("provider") == "copernicus":
+        import copernicus  # only needed (and only installed) for Copernicus variables
+        return copernicus.fetch(cfg, when)
+    return fetch_erddap(cfg, when)
+
+
+def fetch_erddap(cfg, when="last"):
     for lon0, lon1 in lon_ranges(cfg):
         url = griddap_url(cfg, lon0, lon1, when)
         print("  GET", url)
