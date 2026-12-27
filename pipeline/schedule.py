@@ -91,8 +91,8 @@ def status():
         keep = ("state =", "runs =", "last exit code =")
         lines = [ln.strip() for ln in result.stdout.splitlines() if ln.strip().startswith(keep)]
         print("Schedule: installed;", ", ".join(dict.fromkeys(lines)), "\n")
-    import nightly
-    nightly.print_status()
+    import status as data_status
+    data_status.main()
 
 
 def main(argv=None):

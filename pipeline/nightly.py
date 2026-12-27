@@ -1,8 +1,8 @@
 """The nightly job: refresh every variable, retry what fails, fill gaps in the history.
 
 Normally started by the scheduler (see schedule.py), but safe to run by hand at any time:
-    python pipeline/nightly.py            # refresh everything now
-    python pipeline/nightly.py --status   # when did each variable last refresh?
+    python pipeline/nightly.py    # refresh everything now
+    python pipeline/status.py     # when did each variable last refresh, and what failed?
 
 ingest.py knows how to load one (variable, month). This file adds what an unattended job
 needs, because nobody is watching at 3:30 am:
@@ -21,7 +21,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 
 import psycopg
 import requests
@@ -184,40 +184,16 @@ def notify(message):
     subprocess.run(["osascript", "-e", script, message], check=False, timeout=15)
 
 
-def print_status():
-    """Per variable: last good refresh, newest data, and the last error if it's failing."""
-    with db.connect() as conn:
-        rows = {r[0]: r[1:] for r in conn.execute("""
-            select v.key,
-                   (select max(finished_at) from ingest_runs r
-                     where r.variable = v.key and requested = 'last' and status = 'ok'),
-                   (select max(time) from region_stats s where s.variable = v.key),
-                   (select case when status = 'failed' then error end from ingest_runs r
-                     where r.variable = v.key and status <> 'running' order by id desc limit 1)
-            from variables v""")}
-    now = datetime.now(timezone.utc)
-    print(f"{'variable':<15}{'last refresh':<20}{'newest data':<14}latest problem")
-    for key in VARIABLES:
-        good, data, error = rows.get(key, (None, None, None))
-        age = "never" if good is None else f"{(now - good) / timedelta(hours=1):.0f} h ago"
-        newest = f"{data.astimezone(timezone.utc):%Y-%m-%d}" if data else "none"
-        print(f"{key:<15}{age:<20}{newest:<14}{(error or '-').splitlines()[0][:90]}")
-
-
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--variables", help="comma-separated keys (default: all)")
     p.add_argument("--max-age-hours", type=int, default=0,
                    help="don't re-check variables that refreshed within this many hours")
     p.add_argument("--notify", action="store_true", help="show a macOS notification on failure")
-    p.add_argument("--status", action="store_true", help="print when each variable last refreshed, and exit")
     args = p.parse_args(argv)
     keys = args.variables.split(",") if args.variables else list(VARIABLES)
     if unknown := set(keys) - set(VARIABLES):
         p.error(f"unknown variable(s): {', '.join(sorted(unknown))}")
-    if args.status:
-        print_status()
-        return 0
 
     log("Nightly refresh started")
     try:

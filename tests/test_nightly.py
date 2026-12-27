@@ -185,5 +185,7 @@ def test_status_endpoint_reports_overdue_variables(source, monkeypatch, capsys):
     assert not v["sst"]["stale"] and v["salinity"]["stale"]
     assert v["ph"] == {"last_success": None, "stale": True}   # never ran: also overdue
     assert body.json()["ok"] is False
-    nightly.print_status()
-    assert "72 h ago" in capsys.readouterr().out
+    import status
+    status.main()
+    out = capsys.readouterr().out
+    assert next(ln for ln in out.splitlines() if ln.startswith("ph ")).split()[3] == "never"

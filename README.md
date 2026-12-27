@@ -113,7 +113,7 @@ pipeline/
   load_snapshot.py     loads web/data/region_stats.json into the database (offline start)
   export_static.py     writes the newest numbers back out to web/data/ for static mode
   db.py                upserts and the ingest_runs log
-  status.py            what's loaded per layer, and recent import failures
+  status.py            what's loaded per layer, when it last refreshed, and recent failures
 api/main.py            FastAPI: read-only endpoints under /api, also serves web/
 web/                   the map page (MapLibre GL JS); works with the API or static files
 tests/                 pytest
