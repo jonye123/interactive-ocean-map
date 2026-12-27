@@ -49,8 +49,10 @@ open http://localhost:8000/docs      # every API endpoint, try them in the brows
 The pipeline talks to the database on `localhost:5432` (user/password `ocean`/`ocean`, local only).
 Set `DATABASE_URL` to point it elsewhere.
 
-`ingest.py` is safe to re-run: every write is an upsert, so repeats never duplicate rows. Each
-attempt is logged; to see what happened:
+`ingest.py` is safe to re-run: every write is an upsert, so repeats never duplicate rows.
+
+**A layer is greyed out or missing?** Run `python pipeline/status.py`. It shows how much data each layer
+has and the last failed import steps with their errors. Each attempt is also logged in full:
 
 ```bash
 docker compose exec db psql -U ocean -c "select variable, requested, data_time, status, rows_written, error from ingest_runs order by id desc limit 20"
@@ -92,6 +94,7 @@ pipeline/
   load_snapshot.py     loads web/data/region_stats.json into the database (offline start)
   export_static.py     writes the newest numbers back out to web/data/ for static mode
   db.py                upserts and the ingest_runs log
+  status.py            what's loaded per layer, and recent import failures
 api/main.py            FastAPI: read-only endpoints under /api, also serves web/
 web/                   the map page (MapLibre GL JS); works with the API or static files
 tests/                 pytest
