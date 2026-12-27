@@ -26,25 +26,20 @@ from datetime import date
 import requests
 
 import db
-from config import ERDDAP, LAT_MAX, LAT_MIN, LON_MAX, LON_MIN, VARIABLES
+from config import ERDDAP, VARIABLES
 from regions import cell_of, region_id
 
 
-def lon_ranges(cfg):
-    """ERDDAP longitude ranges to request, in the dataset's own convention."""
-    if cfg["lon360"]:
-        return [(LON_MIN, LON_MAX)]
-    # A -180..180 dataset needs two requests: west of the antimeridian
-    # (120E..180) and east of it (180..70W, written as -180..-70).
-    return [(LON_MIN, 179.99), (-179.99, LON_MAX - 360.0)]
+def griddap_url(cfg, when="last"):
+    """`when` is 'last' or an ISO date; ERDDAP picks the nearest time step to a date.
 
-
-def griddap_url(cfg, lon0, lon1, when="last"):
-    """`when` is 'last' or an ISO date; ERDDAP picks the nearest time step to a date."""
+    Latitude and longitude are asked for by position, "first to last, every Nth", not by
+    degrees. So it doesn't matter whether a dataset runs north-to-south or south-to-north,
+    or counts longitude 0..360 or -180..180.
+    """
     s = cfg["stride"]
     t = "[(last)]" if when == "last" else f"[({when}T00:00:00Z)]"
-    lat = f"[({LAT_MAX}):{s}:({LAT_MIN})]" if cfg["lat_desc"] else f"[({LAT_MIN}):{s}:({LAT_MAX})]"
-    query = f"{cfg['var']}{t}{cfg['extra']}{lat}[({lon0}):{s}:({lon1})]"
+    query = f"{cfg['var']}{t}{cfg['extra']}[0:{s}:last][0:{s}:last]"
     return f"{ERDDAP}/griddap/{cfg['dataset']}.json?{query}"
 
 
@@ -57,19 +52,18 @@ def fetch(cfg, when="last"):
 
 
 def fetch_erddap(cfg, when="last"):
-    for lon0, lon1 in lon_ranges(cfg):
-        url = griddap_url(cfg, lon0, lon1, when)
-        print("  GET", url)
-        resp = requests.get(url, timeout=300)
-        resp.raise_for_status()
-        table = resp.json()["table"]
-        cols = table["columnNames"]
-        it, ilat, ilon, ival = (cols.index("time"), cols.index("latitude"),
-                                cols.index("longitude"), cols.index(cfg["var"]))
-        for row in table["rows"]:
-            if row[ival] is None:
-                continue
-            yield row[it], row[ilat], row[ilon] % 360, row[ival]
+    url = griddap_url(cfg, when)
+    print("  GET", url)
+    resp = requests.get(url, timeout=300)
+    resp.raise_for_status()
+    table = resp.json()["table"]
+    cols = table["columnNames"]
+    it, ilat, ilon, ival = (cols.index("time"), cols.index("latitude"),
+                            cols.index("longitude"), cols.index(cfg["var"]))
+    for row in table["rows"]:
+        if row[ival] is None:
+            continue
+        yield row[it], row[ilat], row[ilon] % 360, row[ival]
 
 
 def summarise(samples, valid_ids):

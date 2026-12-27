@@ -8,16 +8,20 @@ Design notes:
   never slow down a user's click.
 - Every endpoint answers from indexed queries on small tables, so responses stay fast as
   history grows.
-- Responses carry Cache-Control headers: regions change only when the grid does (1 day),
-  stats can change during an ingest (5 minutes), and the variable list must always be fresh
-  (no-cache). Picking these is a trade-off between speed and seeing new data promptly.
+- Responses carry Cache-Control headers: stats can change during an ingest (5 minutes), and
+  the variable list must always be fresh (no-cache). Regions are big but rarely change, so the
+  browser keeps its copy and asks "still the same?" each time (an ETag).
+- Responses are compressed. The regions shrink to a small fraction of their size.
 """
+import hashlib
+import json
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
@@ -39,6 +43,7 @@ async def lifespan(_app):
 
 
 app = FastAPI(title="Ocean map API", version="0.1.0", lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 
 def query(sql, params=()):
@@ -100,7 +105,7 @@ def variables(response: Response):
 
 
 @app.get("/api/regions")
-def regions(response: Response):
+def regions(request: Request):
     """All regions as one GeoJSON FeatureCollection, built inside PostGIS."""
     rows = query("""
         select json_build_object(
@@ -112,8 +117,15 @@ def regions(response: Response):
              'geometry', ST_AsGeoJSON(geom, 4)::json) order by region_id)) as fc
         from (select *, row_number() over (order by region_id) - 1 as rn from regions) r
     """)
-    cache(response, 86400)
-    return rows[0]["fc"]
+    body = json.dumps(rows[0]["fc"], separators=(",", ":")).encode()
+    # The tag is a fingerprint of the content. If the browser's copy has the same one, answer
+    # "304 Not Modified" with no body. A fixed lifetime would show an outdated grid until it ran out.
+    # "W/" (weak) because compression changes the bytes but not the meaning.
+    etag = f'W/"{hashlib.sha256(body).hexdigest()[:16]}"'
+    headers = {"ETag": etag, "Cache-Control": "no-cache"}
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return Response(body, media_type="application/json", headers=headers)
 
 
 @app.get("/api/regions/at")
@@ -126,7 +138,7 @@ def region_at(lon: float = Query(..., description="Longitude, -180..360"),
         where ST_Intersects(geom, ST_SetSRID(ST_Point(%s, %s), 4326)) limit 1
     """, (lon360, lat))
     if not rows:
-        raise HTTPException(404, "No Pacific region at that point")
+        raise HTTPException(404, "No ocean region at that point")
     return rows[0]
 
 

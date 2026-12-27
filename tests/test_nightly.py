@@ -142,6 +142,33 @@ def test_a_missing_month_is_repaired(source):
 
 
 @needs_db
+def test_growing_the_map_refetches_every_month_once(source):
+    """An old Pacific-only database: no added_at column, and 13 months already fetched."""
+    nightly.run(["sst"], sleep=no_sleep)
+    with psycopg.connect(URL) as conn:
+        conn.execute("alter table regions drop column added_at")
+        conn.execute("delete from regions where region_id like 'g5_%' and region_id <> 'g5_0_200'")
+    source.asked.clear()
+    assert nightly.run(["sst"], max_age_hours=12, sleep=no_sleep) == {}
+    assert len(source.asked) == 13                        # newest + 12 older months, despite being "fresh"
+    assert rows("select count(*) from regions")[0][0] > 1500
+    source.asked.clear()
+    nightly.run(["sst"], max_age_hours=12, sleep=no_sleep)
+    assert source.asked == []                             # and only once
+
+
+@needs_db
+def test_the_snapshot_does_not_count_as_fetched(source):
+    import load_snapshot
+    with db.connect() as conn:
+        conn.execute("delete from regions")
+        db.upsert_regions(conn, nightly.regions.build(), "grid5")
+    load_snapshot.main()
+    nightly.run(["sst"], sleep=no_sleep)
+    assert len(source.asked) == 13
+
+
+@needs_db
 def test_one_broken_source_does_not_stop_the_others(source):
     source.broken["sst"] = http_error(503)
     failed = nightly.run(["sst", "salinity"], sleep=no_sleep)

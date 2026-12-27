@@ -1,4 +1,4 @@
-// Pacific ocean map: front end.
+// Ocean map: front end.
 // Two ways to get data, behind one interface (see `staticSource` and `apiSource`):
 //   - API mode: when served by the FastAPI app (docker compose up), it asks /api/...
 //     for regions, map colours, a region's values and its history.
@@ -26,7 +26,7 @@
       say: v => `${v < 0.04 ? 'Very clear water' : v < 0.1 ? 'Clear water' : v < 0.3 ? 'Somewhat cloudy water' : 'Murky water'}. Sunlight fades to about a third by ${Math.round(1 / v)} m deep.`,
     },
     salinity: {
-      short: 'Salinity', dec: 2, stops: [[32, '#5aa36b'], [33.5, '#9fd3c7'], [34.5, '#f4f1de'], [35.5, '#e9a86b'], [36.5, '#b5482e']],
+      short: 'Salinity', dec: 2, stops: [[32, '#5aa36b'], [33.5, '#9fd3c7'], [34.5, '#f4f1de'], [35.5, '#e9a86b'], [36.5, '#b5482e'], [38, '#6b1f2a']],
       say: v => v < 33 ? 'Fresher than usual seawater: rain, rivers or melting ice.' : v > 36 ? 'Saltier than usual: strong evaporation.' : 'Typical open-ocean salinity.',
     },
     // From the Copernicus model (estimates, monthly).
@@ -59,8 +59,8 @@
 
   let src, regions, active = 'sst', at = '', selected = null, hovered = null, map, shown = null, detailReq = 0;
 
-  async function load(path) {
-    const r = await fetch(path);
+  async function load(path, options) {
+    const r = await fetch(path, options);
     if (!r.ok) throw new Error(`${path}: ${r.status}`);
     return r.json();
   }
@@ -78,7 +78,10 @@
   }
 
   async function apiSource() {
-    const [rg, vars] = await Promise.all([load('api/regions'), load('api/variables')]);
+    const [rg, vars] = await Promise.all([
+      load('api/regions', { cache: 'no-cache' }), // always check that our copy is still current
+      load('api/variables'),
+    ]);
     const q = a => (a ? `?at=${encodeURIComponent(a)}` : '');
     return {
       mode: 'api', regions: rg, variables: Object.fromEntries(vars.map(v => [v.key, v])),
@@ -236,7 +239,8 @@
     const c = mapColors();
     map = new maplibregl.Map({
       container: 'map',
-      bounds: [[120, -58], [290, 60]], fitBoundsOptions: { padding: 8 }, minZoom: 0, maxZoom: 6,
+      // Start the world at 20°E (southern Africa) so no ocean is cut in half by the map's edge.
+      bounds: [[20, -76], [380, 82]], fitBoundsOptions: { padding: 8 }, minZoom: 0, maxZoom: 6,
       attributionControl: { compact: true },
       style: {
         version: 8,
@@ -248,8 +252,8 @@
           { id: 'sea', type: 'background', paint: { 'background-color': c.sea } },
           { id: 'regions-fill', type: 'fill', source: 'regions', paint: { 'fill-color': colorExpr(active), 'fill-opacity': 0.9 } },
           { id: 'regions-line', type: 'line', source: 'regions', paint: { 'line-color': c.grid, 'line-width': 0.5 } },
-          { id: 'land', type: 'fill', source: 'land', paint: { 'fill-color': c.land } },
-          { id: 'coast', type: 'line', source: 'land', paint: { 'line-color': c.coast, 'line-width': 1 } },
+          { id: 'land', type: 'fill', source: 'land', filter: ['==', ['get', 'kind'], 'land'], paint: { 'fill-color': c.land } },
+          { id: 'coast', type: 'line', source: 'land', filter: ['==', ['get', 'kind'], 'coast'], paint: { 'line-color': c.coast, 'line-width': 1 } },
           { id: 'regions-hi', type: 'line', source: 'regions', paint: {
             'line-color': ['case', ['boolean', ['feature-state', 'selected'], false], '#d6127e', c.ink],
             'line-width': ['case', ['boolean', ['feature-state', 'selected'], false], 3, ['boolean', ['feature-state', 'hover'], false], 1.5, 0],
@@ -258,6 +262,16 @@
       },
     });
     map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-left');
+    // The flat map stretches the polar seas enormously; the globe shows true sizes.
+    map.addControl(new maplibregl.GlobeControl(), 'top-left');
+
+    // A globe is much smaller than a flat world at the same zoom, so zoom in until it fills the space.
+    map.on('projectiontransition', e => {
+      if (e.newProjection !== 'globe') return;
+      const { clientWidth: w, clientHeight: h } = map.getContainer();
+      const zoom = Math.log2(0.9 * Math.min(w, h) * Math.PI / 512); // globe diameter = 512 * 2^zoom / pi
+      if (map.getZoom() < zoom) map.easeTo({ zoom });
+    });
 
     map.on('mousemove', 'regions-fill', e => {
       const id = e.features[0].id;

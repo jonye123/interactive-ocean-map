@@ -10,6 +10,7 @@ needs, because nobody is watching at 3:30 am:
   - a lock, so two runs never overlap;
   - retries with growing pauses, but only for errors that a retry can fix;
   - a time limit on every attempt, so one stuck download can't hang the job forever;
+  - setup: new tables, columns and regions are added before anything is downloaded;
   - catching up: it looks at what is missing, not at what day it is, so a night when the
     computer was off repairs itself on the next run;
   - an exit code and an optional notification when something still failed.
@@ -28,6 +29,7 @@ import requests
 
 import db
 import ingest
+import regions
 from config import VARIABLES
 
 HISTORY_MONTHS = 12          # keep at least this many months before the newest one
@@ -86,30 +88,37 @@ def with_retries(work, label, sleep=time.sleep):
 
 # ---- what needs doing ----------------------------------------------------------------
 
+# A successful fetch only counts if it began after the newest region was added. When the map
+# grows, every earlier fetch is missing the new regions, so everything is due again.
+# Loading the snapshot file doesn't count either: it has no minimum or maximum per region.
+COMPLETE = """status = 'ok' and requested <> 'snapshot' and started_at >= (select coalesce(max(added_at), '-infinity') from regions)"""
+
+
 def refreshed_since(conn, key, hours):
     """Has the newest data for this variable been checked successfully in the last `hours`?"""
     return conn.execute(
-        """select exists (select 1 from ingest_runs where variable = %s and requested = 'last'
-                          and status = 'ok' and finished_at > now() - make_interval(hours => %s))""",
+        f"""select exists (select 1 from ingest_runs where variable = %s and requested = 'last'
+                           and {COMPLETE} and finished_at > now() - make_interval(hours => %s))""",
         (key, hours)).fetchone()[0]
 
 
 def missing_months(conn, key):
-    """Months to backfill, newest first: the ones before our newest data that have no rows.
+    """Months to backfill, newest first: the ones before our newest data that we have not
+    fetched, or fetched before the map grew.
 
     Counting back from the newest data (not from today) matters: sources publish a month or
     two late, and asking for a month that doesn't exist yet would "fail" every night.
     A month the source already answered for is skipped too, even if it had to give us a
     neighbouring month instead; otherwise we would ask again every night forever.
     """
-    have = {r[0] for r in conn.execute(
-        "select distinct to_char(time at time zone 'UTC', 'YYYY-MM') from region_stats where variable = %s",
-        (key,))}
-    if not have:
+    newest = conn.execute(
+        "select max(time at time zone 'UTC')::date from region_stats where variable = %s", (key,)).fetchone()[0]
+    if not newest:
         return []
-    answered = {r[0] for r in conn.execute(
-        "select distinct requested from ingest_runs where variable = %s and status = 'ok'", (key,))}
-    newest = datetime.strptime(max(have), "%Y-%m").date()
+    done = conn.execute(
+        f"""select requested, to_char(data_time at time zone 'UTC', 'YYYY-MM')
+            from ingest_runs where variable = %s and {COMPLETE}""", (key,)).fetchall()
+    answered, have = {r[0] for r in done}, {r[1] for r in done}
     wanted = list(ingest.mid_months(newest, HISTORY_MONTHS + 1))[1:]
     return [day for day in wanted if day[:7] not in have and day not in answered]
 
@@ -161,10 +170,13 @@ def run(keys, max_age_hours=0, sleep=time.sleep):
         if not guard.execute("select pg_try_advisory_lock(%s)", (LOCK_ID,)).fetchone()[0]:
             log("Another run is in progress; nothing to do")
             return {}
+        # Bring the tables, variables and regions in line with the code first. After an update
+        # that adds regions, the next run then loads their data with no extra steps.
+        db.apply_schema(guard)
         db.upsert_variables(guard, VARIABLES)
+        with guard.transaction():
+            db.upsert_regions(guard, regions.build(), regions.SCHEME)
         valid_ids = {r[0] for r in guard.execute("select region_id from regions")}
-        if not valid_ids:
-            return {"setup": "no regions loaded yet, run: python pipeline/regions.py --db"}
         failed = {}
         for key in keys:
             log(f"{key}: checking {VARIABLES[key]['dataset']}")

@@ -15,8 +15,6 @@ from pathlib import Path
 
 import copernicusmarine
 
-from config import LAT_MAX, LAT_MIN, LON_MAX, LON_MIN
-
 
 def require_login():
     """Fail fast instead of letting the toolbox stop and wait for a typed password,
@@ -29,17 +27,10 @@ def require_login():
         raise RuntimeError("Not logged in to Copernicus Marine. Run once: copernicusmarine login")
 
 
-def lon_ranges():
-    # Copernicus global grids run -180..180, so the Pacific is two pieces either side of 180°.
-    return [(LON_MIN, 179.99), (-180.0, LON_MAX - 360.0)]
-
-
-def open_slice(cfg, when, lon0, lon1):
+def open_slice(cfg, when):
     ds = copernicusmarine.open_dataset(
         dataset_id=cfg["dataset"],
         variables=[cfg["var"]],
-        minimum_longitude=lon0, maximum_longitude=lon1,
-        minimum_latitude=LAT_MIN, maximum_latitude=LAT_MAX,
         minimum_depth=0, maximum_depth=1,  # top level only (~0.5 m)
     )
     da = ds[cfg["var"]]
@@ -68,6 +59,5 @@ def samples_from(da):
 
 def fetch(cfg, when="last"):
     require_login()
-    for lon0, lon1 in lon_ranges():
-        print(f"  open {cfg['dataset']} {cfg['var']} lon {lon0}..{lon1} @ {when}")
-        yield from samples_from(open_slice(cfg, when, lon0, lon1))
+    print(f"  open {cfg['dataset']} {cfg['var']} @ {when}")
+    yield from samples_from(open_slice(cfg, when))
