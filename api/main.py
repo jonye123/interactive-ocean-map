@@ -8,8 +8,9 @@ Design notes:
   never slow down a user's click.
 - Every endpoint answers from indexed queries on small tables, so responses stay fast as
   history grows.
-- Responses carry Cache-Control headers: regions never change between deploys, and stats
-  change at most once per ingest. A browser or CDN can then reuse answers without asking.
+- Responses carry Cache-Control headers: regions change only when the grid does (1 day),
+  stats can change during an ingest (5 minutes), and the variable list must always be fresh
+  (no-cache). Picking these is a trade-off between speed and seeing new data promptly.
 """
 import os
 from contextlib import asynccontextmanager
@@ -91,7 +92,9 @@ def variables(response: Response):
         from variables v left join region_stats s on s.variable = v.key
         group by v.key order by v.key
     """)
-    cache(response, 300)
+    # This list changes while an ingest is running, so browsers must re-check it every time.
+    # (A 5-minute cache here could hide layers that were loaded a minute ago.)
+    response.headers["Cache-Control"] = "no-cache"
     return [{**{k: r[k] for k in ("key", "label", "units", "source", "dataset")},
              "times": [iso(t) for t in sorted(r["times"], reverse=True)]} for r in rows]
 
@@ -138,7 +141,7 @@ def map_values(variable: str, response: Response,
     if t is None:
         raise HTTPException(404, f"No data for {variable!r}" + (f" on or before {at}" if at else ""))
     rows = query("select region_id, mean from region_stats where variable = %s and time = %s", (variable, t))
-    cache(response, 3600)
+    cache(response, 300)
     return {"variable": variable, "time": iso(t), "values": {r["region_id"]: r["mean"] for r in rows}}
 
 
@@ -155,7 +158,7 @@ def region_detail(region_id: str, response: Response,
         where region_id = %s and (%s::timestamptz is null or time <= %s::timestamptz)
         order by variable, time desc
     """, (region_id, at, at))
-    cache(response, 3600)
+    cache(response, 300)
     return {**head[0], "values": {r["variable"]: {"time": iso(r["time"]), "mean": r["mean"], "min": r["min"],
                                                   "max": r["max"], "n": r["n"]} for r in rows}}
 
@@ -172,7 +175,7 @@ def region_history(region_id: str, variable: str, response: Response,
           and (%s::timestamptz is null or time <= %s::timestamptz)
         order by time
     """, (region_id, variable, start, start, end, end))
-    cache(response, 3600)
+    cache(response, 300)
     return [{**r, "time": iso(r["time"])} for r in rows]
 
 

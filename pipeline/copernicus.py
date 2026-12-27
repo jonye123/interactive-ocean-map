@@ -44,8 +44,12 @@ def open_slice(cfg, when, lon0, lon1):
     )
     da = ds[cfg["var"]]
     da = da.isel(time=-1) if when == "last" else da.sel(time=when, method="nearest")
-    if "depth" in da.dims:
-        da = da.isel(depth=0)
+    # Keep only the top level, whatever the vertical axis is called, and drop any other
+    # length-1 dimension so we are left with a plain (latitude, longitude) grid.
+    for dim in ("depth", "elevation"):
+        if dim in da.dims:
+            da = da.isel({dim: 0 if dim == "depth" else -1})
+    da = da.squeeze(drop=False)
     s = cfg["stride"]
     return da.isel(latitude=slice(None, None, s), longitude=slice(None, None, s))
 

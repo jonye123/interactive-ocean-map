@@ -1,0 +1,34 @@
+"""Show what is in the database and what went wrong recently.
+
+Run:  python pipeline/status.py
+
+First thing to run when a layer is missing or empty on the map.
+"""
+import db
+
+
+def main():
+    with db.connect() as conn:
+        rows = conn.execute("""
+            select v.key, count(s.*) as rows, count(distinct s.time) as months, max(s.time) as newest
+            from variables v left join region_stats s on s.variable = v.key
+            group by v.key order by v.key
+        """).fetchall()
+        print(f"{'variable':<15}{'rows':>7}{'months':>8}  newest")
+        for key, n, months, newest in rows:
+            print(f"{key:<15}{n:>7}{months:>8}  {newest or '-- no data: this layer will be greyed out'}")
+
+        fails = conn.execute("""
+            select variable, requested, started_at, error from ingest_runs
+            where status <> 'ok' order by id desc limit 10
+        """).fetchall()
+        if fails:
+            print("\nRecent failed or unfinished ingest steps (newest first):")
+            for var, req, started, err in fails:
+                print(f"  {started:%Y-%m-%d %H:%M}  {var} @ {req}: {err or 'still running, or the run was interrupted'}")
+        else:
+            print("\nNo failed ingest steps logged.")
+
+
+if __name__ == "__main__":
+    main()

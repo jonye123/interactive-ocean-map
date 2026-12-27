@@ -45,3 +45,12 @@ def test_missing_login_fails_fast(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     with pytest.raises(RuntimeError, match="copernicusmarine login"):
         next(copernicus.fetch(VARIABLES["oxygen"]))
+
+
+def test_elevation_axis_and_extra_length_one_dims(monkeypatch):
+    ds = fake_dataset().rename({"depth": "elevation"}).assign_coords(elevation=[-0.494])
+    ds = ds.expand_dims(member=[0])  # an extra length-1 dimension must not break reading
+    monkeypatch.setattr(copernicus.copernicusmarine, "open_dataset", lambda **kw: ds)
+    da = copernicus.open_slice(VARIABLES["ph"] | {"var": "o2"}, "last", -180, -70)
+    assert set(da.dims) == {"latitude", "longitude"}
+    assert len(list(copernicus.samples_from(da))) == 12

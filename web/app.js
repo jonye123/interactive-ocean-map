@@ -95,7 +95,8 @@
   // ---- drawing --------------------------------------------------------------------------
   function colorExpr(key) {
     const L = LAYERS[key];
-    const input = L.log ? ['ln', ['get', key]] : ['get', key];
+    // Models can give tiny or slightly negative nutrient values; clamp before taking a log.
+    const input = L.log ? ['ln', ['max', ['get', key], 0.0001]] : ['get', key];
     const stops = L.stops.flatMap(([v, c]) => [L.log ? Math.log(v) : v, c]);
     return ['case', ['has', key], ['interpolate', ['linear'], input, ...stops], 'rgba(110,125,132,.28)'];
   }
