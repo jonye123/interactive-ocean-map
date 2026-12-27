@@ -20,7 +20,7 @@ and how they have changed month by month:
 The second group comes from a computer model, not a satellite: it has no cloud gaps and covers chemistry
 satellites can't see, but the values are estimates. The model keeps a rolling two-year window.
 
-**Where we are:** phase 1 of the plan, a PostGIS database and a FastAPI service, keeping history.
+**Where we are:** phase 2 of the plan: a PostGIS database and a FastAPI service, refreshed by a nightly job.
 See [docs/architecture.md](docs/architecture.md) for how it fits together and why.
 
 ## Run it (phase 1: database + API)
@@ -59,6 +59,23 @@ docker compose exec db psql -U ocean -c "select variable, requested, data_time, 
 The ERDDAP server is sometimes slow or answers 503. Failed steps are logged and skipped; run the
 same command again later and it will fill the gaps.
 
+## Refresh it every night (macOS)
+
+```bash
+python pipeline/schedule.py install            # every night at 03:30, or add: --at 07:00
+python pipeline/schedule.py status             # is it on, and when did each variable last refresh?
+python pipeline/schedule.py uninstall
+```
+
+Install it with the same virtual environment you use for `ingest.py`. It also runs once right away, so you
+can watch it work with `tail -f logs/nightly.log`. Asleep at 03:30? It runs when the Mac wakes. Switched off?
+It runs at the next login. Docker Desktop has to be running, so turn on "Start Docker Desktop when you sign in"
+in its settings. If something still fails after retries you get a notification, and the map's side panel names
+any layer that hasn't refreshed in two days.
+
+To refresh by hand: `python pipeline/nightly.py`. [docs/architecture.md](docs/architecture.md#phase-2-the-nightly-job)
+explains the design.
+
 ## Run it without the API (phase 0 mode)
 
 The page still works from plain files, using the snapshot in `web/data/` (newest month only, no history):
@@ -88,6 +105,8 @@ pipeline/
   config.py            what we measure: datasets, variables, the Pacific outline, grid size
   regions.py           builds the region grid; --db loads it
   ingest.py            downloads, summarises per region, upserts into region_stats
+  nightly.py           the unattended job: retries, gap filling, locking, failure report
+  schedule.py          installs nightly.py in macOS's scheduler (launchd)
   copernicus.py        the Copernicus Marine source (oxygen, pH, nutrients)
   load_snapshot.py     loads web/data/region_stats.json into the database (offline start)
   export_static.py     writes the newest numbers back out to web/data/ for static mode

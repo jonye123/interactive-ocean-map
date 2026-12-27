@@ -87,6 +87,7 @@ API and static files. The page works in both modes, which also means the static 
 
 | Endpoint | Answers |
 |---|---|
+| `GET /api/status` | when each variable last refreshed, and which are overdue |
 | `GET /api/variables` | what is measured and which time steps exist |
 | `GET /api/regions` | region shapes (GeoJSON) |
 | `GET /api/map/{variable}?at=` | one number per region for colouring, newest on or before `at` |
@@ -98,7 +99,6 @@ Try them all at `http://localhost:8000/docs`; FastAPI generates that page from t
 
 ### Deliberately not done yet
 
-- **Scheduling.** Ingest runs when you run it. Phase 2 adds a nightly job.
 - **Migrations.** `db/schema.sql` is applied once. When the schema starts changing, a migration tool
   (Alembic) will track versions.
 - **Vector tiles.** 664 regions as GeoJSON is ~160 KB; fine. Finer regions will need tiles.
@@ -122,6 +122,42 @@ Other choices worth noticing:
 - **Observations vs models.** Satellites measure but have gaps; models fill gaps but estimate. The map labels
   model layers so a reader knows which is which.
 
+## Phase 2: the nightly job
+
+```
+ launchd (03:30, or on wake / login)
+    --> nightly.py --> lock --> for each variable: newest data --> missing months --> region_stats
+                                    |  retry temporary errors                          ingest_runs
+                                    +--> still failing? log, notification, exit code 1      |
+ map side panel <-- /api/status <-- "when did each variable last succeed?" <----------------+
+```
+
+**The scheduler and the job are separate.** `schedule.py` only decides *when*; `nightly.py` only knows *what*.
+Moving to a server later means replacing one launchd entry with one cron line. The job doesn't change.
+
+**It works from what is missing, not from the date.** A simple job says "it's the 27th, load the 27th", and a
+night when the Mac was off leaves a hole forever. This one compares what we have with what we want (the newest
+data plus the 12 months before it) and loads the difference. Missed nights repair themselves.
+
+**Most nights find nothing new, and that's fine.** Most of our sources are monthly. But they publish on no fixed
+day and sometimes correct the newest month, so we ask nightly. Upserts make asking again harmless.
+
+**Retry only what a retry can fix.** A 503, a timeout or a dropped connection may work in a minute; a 404 or a
+missing login will not. Temporary errors get two more tries, after about 30 s and 2 min. The waits grow to give
+a struggling server room (*exponential backoff*) and are slightly random (*jitter*) so clients that failed
+together don't all return together.
+
+**Contain failures.** Each variable is handled on its own, so NOAA being down doesn't stop Copernicus. Within one
+variable we stop at the first step that fails for good: no point asking a dead server for 12 older months.
+Every attempt has a 10-minute limit, because a job that hangs is worse than one that fails: it reports nothing.
+
+**One run at a time.** A Postgres *advisory lock* makes a second run exit. Postgres releases it when the
+connection closes, even after a crash. A lock file could be left behind and block every later night.
+
+**Detect silence, not only errors.** The nasty failure is the job that never started: no error is logged
+because nothing ran. So `/api/status` asks "when did this last *succeed*?" and calls 48 hours without success
+overdue. The nightly job can't report its own absence; the API, which runs separately, can.
+
 ## Choices so far
 
 | Piece | Phase 0 | Phase 1 (now) | Likely next |
@@ -130,13 +166,13 @@ Other choices worth noticing:
 | Storage | JSON file | PostGIS, history kept | partitions by year if it grows large |
 | API | none | FastAPI, read-only | add caching layer / CDN when deployed |
 | Map | MapLibre + GeoJSON | same, month picker + history chart | vector tiles (PMTiles) for finer regions |
-| Scheduling | by hand | by hand | nightly job (cron / GitHub Actions) |
+| Scheduling | by hand | nightly job, launchd on the Mac (phase 2) | cron on a server once hosted |
 
 ## Phases
 
 0. Static prototype: one snapshot, five surface variables, 5° grid. Done.
-1. **Database + API, keep history** (this). Done.
-2. Nightly automation, tiles, caching.
+1. Database + API, keep history. Done.
+2. **Nightly automation** (this). Done. Tiles and more caching wait until finer regions need them.
 3. Deploy online.
 4. Reefs (Allen Coral Atlas, Coral Reef Watch bleaching alerts).
 5. Fish (OBIS occurrences, Global Fishing Watch).

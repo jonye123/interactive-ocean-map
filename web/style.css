@@ -58,3 +58,5 @@ h1{font-weight:800;font-size:clamp(28px,3vw,36px);line-height:1.05;margin:0}
   main{grid-template-columns:1fr;grid-template-rows:58vh auto;height:auto}
   #panel{border-left:0;border-top:2px solid var(--contour)}
 }
+#freshness{margin:0;font-size:14px;color:var(--muted)}
+#freshness.late{color:var(--contour);font-weight:600}
