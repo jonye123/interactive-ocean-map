@@ -1,7 +1,7 @@
 :root{
   color-scheme:light dark;
   --sea:light-dark(#bfe3ee,#0d1c24);
-  --land:light-dark(#fbfbf2,#1f2c33);
+  --land:light-dark(#505c50,#5c6850);
   --paper:light-dark(#fbfbf2,#12232c);
   --ink:light-dark(#13242e,#e6eef1);
   --muted:light-dark(#4c5f69,#9db1ba);
