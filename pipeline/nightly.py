@@ -49,7 +49,9 @@ def is_permanent(error):
     """Would trying again give the same answer? Then don't."""
     if isinstance(error, requests.HTTPError) and error.response is not None:
         code = error.response.status_code
-        return 400 <= code < 500 and code not in (408, 429)   # our request is wrong
+        # Most 4xx codes mean our request is wrong. Not 404: ERDDAP has answered 404 for a month
+        # that it served normally minutes later.
+        return 400 <= code < 500 and code not in (404, 408, 429)
     if isinstance(error, requests.RequestException):
         return False                                          # network trouble
     if "copernicusmarine login" in str(error) or type(error).__name__ == "InvalidUsernameOrPassword":
@@ -137,8 +139,11 @@ def wait_for_database(limit=DB_WAIT, sleep=time.sleep):
 
 
 def refresh_variable(key, valid_ids, max_age_hours=0, sleep=time.sleep):
-    """Bring one variable up to date. Raises on the first step that can't be completed:
-    if a source is down there is no point asking it for 12 older months as well."""
+    """Bring one variable up to date, and raise at the end if anything is still missing.
+
+    One bad month must not block the older ones. But if the newest data fails, or two months
+    in a row, the source is probably down and there is no point asking for the rest.
+    """
     # A connection per variable: if the database restarts, only this variable is lost.
     with db.connect() as conn:
         conn.autocommit = True   # read-only checks shouldn't hold a transaction open
@@ -157,8 +162,21 @@ def refresh_variable(key, valid_ids, max_age_hours=0, sleep=time.sleep):
         conn.commit()
         if gaps:
             log(f"{key}: filling {len(gaps)} missing month(s)")
+        errors, in_a_row = [], 0
         for when in gaps:
-            step(when)
+            try:
+                step(when)
+                in_a_row = 0
+            except Exception as e:
+                log(f"{key} @ {when}: giving up for now: {type(e).__name__}: {e}")
+                errors.append((when[:7], e))
+                in_a_row += 1
+                if in_a_row == 2:
+                    break
+        if errors:
+            missing = ", ".join(month for month, _ in errors)
+            raise RuntimeError(f"newest data is fine, but could not load {missing}. "
+                               f"The next run will try again. Last error: {errors[-1][1]}")
 
 
 def run(keys, max_age_hours=0, sleep=time.sleep):

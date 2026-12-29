@@ -55,7 +55,10 @@ def fetch_erddap(cfg, when="last"):
     url = griddap_url(cfg, when)
     print("  GET", url)
     resp = requests.get(url, timeout=300)
-    resp.raise_for_status()
+    if not resp.ok:
+        # ERDDAP explains itself in the body. Keep that: "404" alone doesn't say what is missing.
+        reason = " ".join(resp.text.split())[:300]
+        raise requests.HTTPError(f"{resp.status_code} from {url}: {reason}", response=resp)
     table = resp.json()["table"]
     cols = table["columnNames"]
     it, ilat, ilon, ival = (cols.index("time"), cols.index("latitude"),

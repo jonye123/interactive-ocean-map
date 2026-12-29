@@ -143,13 +143,15 @@ data plus the 12 months before it) and loads the difference. Missed nights repai
 **Most nights find nothing new, and that's fine.** Most of our sources are monthly. But they publish on no fixed
 day and sometimes correct the newest month, so we ask nightly. Upserts make asking again harmless.
 
-**Retry only what a retry can fix.** A 503, a timeout or a dropped connection may work in a minute; a 404 or a
-missing login will not. Temporary errors get two more tries, after about 30 s and 2 min. The waits grow to give
+**Retry only what a retry can fix.** A 503, a timeout or a dropped connection may work in a minute; a malformed
+request or a missing login will not. The line isn't always clear: a 404 normally means "doesn't exist", but NOAA's
+server has returned one for a month it served minutes later, so we retry those too. Temporary errors get two more tries, after about 30 s and 2 min. The waits grow to give
 a struggling server room (*exponential backoff*) and are slightly random (*jitter*) so clients that failed
 together don't all return together.
 
 **Contain failures.** Each variable is handled on its own, so NOAA being down doesn't stop Copernicus. Within one
-variable we stop at the first step that fails for good: no point asking a dead server for 12 older months.
+variable, a single bad month is skipped so the older ones still load. If the newest data or two months in a row
+fail, we stop: no point asking a dead server for the rest.
 Every attempt has a 10-minute limit, because a job that hangs is worse than one that fails: it reports nothing.
 
 **One run at a time.** A Postgres *advisory lock* makes a second run exit. Postgres releases it when the
