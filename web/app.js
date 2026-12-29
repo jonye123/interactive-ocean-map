@@ -217,9 +217,10 @@
 
   function mapColors() {
     // Same colours as style.css (CSS light-dark() values can't be handed to MapLibre).
+    // Land is moss green because every data scale, and the grey for "no data", stays well clear of it.
     return isDark()
-      ? { sea: '#0d1c24', land: '#1f2c33', coast: '#e08a4f', grid: 'rgba(255,255,255,.12)', ink: '#e6eef1' }
-      : { sea: '#bfe3ee', land: '#fbfbf2', coast: '#a8551b', grid: 'rgba(19,36,46,.15)', ink: '#13242e' };
+      ? { sea: '#0d1c24', land: '#5c6850', coast: '#e08a4f', grid: 'rgba(255,255,255,.12)', ink: '#e6eef1' }
+      : { sea: '#bfe3ee', land: '#505c50', coast: '#a8551b', grid: 'rgba(19,36,46,.15)', ink: '#13242e' };
   }
 
   function restyle() {
