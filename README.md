@@ -1,6 +1,6 @@
 # Interactive Ocean Map
 
-An interactive map of the world's oceans. Click a region to see its surface water conditions,
+An interactive map of the world's oceans, in 5° squares that become 1° squares as you zoom in. Click one to see its surface water conditions,
 and how they have changed month by month:
 
 | Layer | What it tells you | Source (via NOAA CoastWatch ERDDAP) |
@@ -36,7 +36,7 @@ pip install -r pipeline/requirements.txt
 copernicusmarine login      # asks for your Copernicus username and password, saves them in ~/.copernicusmarine
 
 # 3. Load the region grid, then data
-python pipeline/regions.py --db             # 1,950 regions into the database
+python pipeline/regions.py --db             # both grids: 1,950 + 43,354 squares
 python pipeline/ingest.py --months-back 12  # newest month + 12 months of history from NOAA
 #   (no internet / NOAA down? load the committed snapshot instead:
 #    python pipeline/load_snapshot.py)
@@ -67,13 +67,15 @@ After pulling new code, rebuild the API and run the nightly job once by hand:
 
 ```bash
 git pull
+pip install -r pipeline/requirements.txt
 docker compose up -d --build
 python pipeline/nightly.py
 ```
 
-The job brings the database up to date first, then downloads whatever is missing. Coming from the Pacific-only
-version, that means 13 months of worldwide data for every layer, so the first run takes much longer than usual.
-It is safe to stop and restart. Your existing history stays.
+The job brings the database up to date first, then downloads whatever is missing. Coming from a
+version without the 1° squares, that means 13 months of every layer again, in finer detail: roughly 500 MB to
+download and 1 GB of database, so the first run takes much longer than usual.
+It is safe to stop and restart. Your existing history stays, and months that aren't loaded at 1° yet show 5° squares.
 
 ## Refresh it every night (macOS)
 
@@ -94,7 +96,7 @@ explains the design.
 
 ## Run it without the API (phase 0 mode)
 
-The page still works from plain files, using the snapshot in `web/data/` (newest month only, no history):
+The page still works from plain files, using the snapshot in `web/data/` (5° squares, newest month only, no history):
 
 ```bash
 cd web && python3 -m http.server 8000
@@ -118,8 +120,8 @@ GitHub Actions runs both on every push.
 ```
 db/schema.sql          tables: regions, variables, region_stats, ingest_runs
 pipeline/
-  config.py            what we measure: datasets, variables, grid size
-  regions.py           builds the region grid; --db loads it
+  config.py            what we measure: datasets, variables, grid sizes
+  regions.py           builds the 5° and 1° grids; --db loads them
   ingest.py            downloads, summarises per region, upserts into region_stats
   nightly.py           the unattended job: retries, gap filling, locking, failure report
   schedule.py          installs nightly.py in macOS's scheduler (launchd)
@@ -137,9 +139,10 @@ docker-compose.yml     PostGIS + API
 ## Assumptions to revisit
 
 - **The grid stops at 85°N**, because web maps can't draw the last 5° around the pole. Lakes and the Caspian Sea are
-  left out. Squares with only a sliver of coast can be missed, since sea is checked every 0.5°.
+  left out. Squares with only a sliver of coast can be missed, since sea is checked every 0.5° (0.25° for the small squares)
+  against a simplified coastline.
 - **Polar gaps are real.** Satellites can't see through sea ice or winter darkness. The Copernicus model layers can.
-- **Regions are 5° squares.** They are equal in degrees, not in area: a square at 60°N covers half the area of one
+- **Regions are squares in degrees.** They are equal in degrees, not in area: a square at 60°N covers half the area of one
   at the equator. H3 hexagons would fix that. The database has a `scheme` column so H3 hexagons or ocean provinces can sit
   alongside later.
 - **Surface only.** No depth profiles yet.

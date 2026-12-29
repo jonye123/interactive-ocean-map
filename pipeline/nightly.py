@@ -114,7 +114,7 @@ def missing_months(conn, key):
     neighbouring month instead; otherwise we would ask again every night forever.
     """
     newest = conn.execute(
-        "select max(time at time zone 'UTC')::date from region_stats where variable = %s", (key,)).fetchone()[0]
+        "select (max(time) at time zone 'UTC')::date from region_stats where variable = %s", (key,)).fetchone()[0]
     if not newest:
         return []
     done = conn.execute(
@@ -193,7 +193,7 @@ def run(keys, max_age_hours=0, sleep=time.sleep):
         db.apply_schema(guard)
         db.upsert_variables(guard, VARIABLES)
         with guard.transaction():
-            db.upsert_regions(guard, regions.build(), regions.SCHEME)
+            regions.load(guard)
         valid_ids = {r[0] for r in guard.execute("select region_id from regions")}
         failed = {}
         for key in keys:

@@ -24,19 +24,19 @@ def test_slice_and_samples(monkeypatch):
     monkeypatch.setattr(copernicus.copernicusmarine, "open_dataset", lambda **kw: fake_dataset())
     cfg = VARIABLES["oxygen"]
     da = copernicus.open_slice(cfg, "last")
-    assert da.sizes == {"latitude": 4, "longitude": 4}           # every 4th point
-    samples = list(copernicus.samples_from(da))
-    assert samples[0][0] == "2026-11-16T00:00:00Z"
-    assert all(200 <= s[2] < 204 for s in samples)                # longitudes now 0..360
-    assert len(samples) == 12                                     # NaN column dropped
+    assert da.sizes == {"latitude": 16, "longitude": 16}         # every point
+    grid = ingest.as_grid(da)
+    assert grid[0] == "2026-11-16T00:00:00Z"
+    stats = ingest.summarise(grid, {"g5_-5_200", "g5_0_200"})     # longitudes now 0..360
+    assert [s["n"] for s in stats.values()] == [8 * 14, 8 * 14]   # two NaN columns dropped
     older = copernicus.open_slice(cfg, "2026-10-10")
     assert str(older["time"].values).startswith("2026-10-16")    # nearest month
 
 
 def test_ingest_routes_copernicus_variables(monkeypatch):
     called = {}
-    monkeypatch.setattr(copernicus, "fetch", lambda cfg, when: called.setdefault("cfg", cfg) and iter(()))
-    list(ingest.fetch(VARIABLES["ph"], "last"))
+    monkeypatch.setattr(copernicus, "fetch", lambda cfg, when: called.setdefault("cfg", cfg))
+    ingest.fetch(VARIABLES["ph"], "last")
     assert called["cfg"]["var"] == "ph"
 
 
@@ -44,7 +44,7 @@ def test_missing_login_fails_fast(monkeypatch, tmp_path):
     monkeypatch.delenv("COPERNICUSMARINE_SERVICE_USERNAME", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     with pytest.raises(RuntimeError, match="copernicusmarine login"):
-        next(copernicus.fetch(VARIABLES["oxygen"]))
+        copernicus.fetch(VARIABLES["oxygen"])
 
 
 def test_elevation_axis_and_extra_length_one_dims(monkeypatch):
@@ -53,4 +53,4 @@ def test_elevation_axis_and_extra_length_one_dims(monkeypatch):
     monkeypatch.setattr(copernicus.copernicusmarine, "open_dataset", lambda **kw: ds)
     da = copernicus.open_slice(VARIABLES["ph"] | {"var": "o2"}, "last")
     assert set(da.dims) == {"latitude", "longitude"}
-    assert len(list(copernicus.samples_from(da))) == 12
+    assert ingest.as_grid(da)[3].shape == (16, 16)

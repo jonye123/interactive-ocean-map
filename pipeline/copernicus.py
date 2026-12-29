@@ -1,4 +1,4 @@
-"""Read Copernicus Marine model data (oxygen, pH, nutrients) as ingest samples.
+"""Read Copernicus Marine model data (oxygen, pH, nutrients) for ingest.py.
 
 Copernicus needs a free account. Log in once on your machine and the toolbox remembers it:
     copernicusmarine login
@@ -7,13 +7,15 @@ nothing in the repo) ever holds the password.
 
 Unlike ERDDAP, where we build a URL, here the toolbox gives us an xarray Dataset that is
 *lazy*: slicing it only describes what we want, and data is downloaded when we read values.
-So we slice down to one time step, the top depth level and every 4th grid point first, and
-only then pull the numbers. Same idea as ERDDAP's stride: push the cutting to the server.
+So we slice down to one time step and the top depth level first, and only
+then pull the numbers. Same idea as ERDDAP's stride: push the cutting to the server.
 """
 import os
 from pathlib import Path
 
 import copernicusmarine
+
+from ingest import as_grid
 
 
 def require_login():
@@ -45,19 +47,7 @@ def open_slice(cfg, when):
     return da.isel(latitude=slice(None, None, s), longitude=slice(None, None, s))
 
 
-def samples_from(da):
-    """Turn a 2-D (latitude, longitude) DataArray into (time, lat, lon360, value) tuples."""
-    t = str(da["time"].values)[:19] + "Z"
-    values = da.values  # this is where the download actually happens
-    lats, lons = da["latitude"].values, da["longitude"].values
-    for i, lat in enumerate(lats):
-        for j, lon in enumerate(lons):
-            v = values[i, j]
-            if v == v:  # NaN (land) is the only value not equal to itself
-                yield t, float(lat), float(lon) % 360, float(v)
-
-
 def fetch(cfg, when="last"):
     require_login()
     print(f"  open {cfg['dataset']} {cfg['var']} @ {when}")
-    yield from samples_from(open_slice(cfg, when))
+    return as_grid(open_slice(cfg, when))   # reading .values is where the download happens

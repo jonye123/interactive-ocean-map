@@ -3,6 +3,7 @@ import os
 import time
 from pathlib import Path
 
+import numpy as np
 import psycopg
 import pytest
 import requests
@@ -54,7 +55,7 @@ def test_the_servers_explanation_is_kept(monkeypatch):
     resp.status_code, resp._content = 404, b'Error {\n  message="Not Found: no matching results";\n}'
     monkeypatch.setattr(ingest.requests, "get", lambda *a, **kw: resp)
     with pytest.raises(requests.HTTPError, match="no matching results") as e:
-        list(ingest.fetch_erddap(ingest.VARIABLES["sst"]))
+        ingest.fetch_erddap(ingest.VARIABLES["sst"])
     assert e.value.response.status_code == 404
 
 
@@ -122,7 +123,7 @@ def source(monkeypatch):
             if key in self.broken:
                 raise self.broken[key]
             month = "2026-11" if when == "last" else when[:7]
-            return iter([(f"{month}-16T00:00:00Z", 1.0, 201.0, 27.0)])
+            return (f"{month}-16T00:00:00Z", np.array([1.0]), np.array([201.0]), np.array([[27.0]]))
 
     s = Source()
     s.asked, s.broken, s.broken_months = [], {}, set()
@@ -139,7 +140,7 @@ def rows(sql):
 def test_first_run_fills_history_and_second_only_checks_newest(source):
     assert nightly.run(["sst"], sleep=no_sleep) == {}
     assert len(source.asked) == 13
-    months = [r[0] for r in rows("select to_char(time at time zone 'UTC', 'YYYY-MM') from region_stats order by 1")]
+    months = [r[0] for r in rows("select to_char(time at time zone 'UTC', 'YYYY-MM') from region_stats where region_id like 'g5%' order by 1")]
     assert months[0] == "2025-11" and months[-1] == "2026-11" and len(months) == 13
     source.asked.clear()
     assert nightly.run(["sst"], sleep=no_sleep) == {}
@@ -189,7 +190,7 @@ def test_one_bad_month_does_not_block_the_others(source):
     source.broken_months = {"2026-08"}
     failed = nightly.run(["sst"], sleep=no_sleep)
     assert "could not load 2026-08" in failed["sst"]
-    assert rows("select count(*) from region_stats") == [(12,)]
+    assert rows("select count(distinct time) from region_stats") == [(12,)]
     source.broken_months, source.asked = set(), []
     assert nightly.run(["sst"], sleep=no_sleep) == {}         # the next run repairs just that month
     assert source.asked == [("sst", "last"), ("sst", "2026-08-14")]
@@ -208,7 +209,7 @@ def test_one_broken_source_does_not_stop_the_others(source):
     failed = nightly.run(["sst", "salinity"], sleep=no_sleep)
     assert list(failed) == ["sst"]
     assert [a for a in source.asked if a[0] == "sst"] == [("sst", "last")] * 3   # retried, no backfill
-    assert rows("select count(*) from region_stats where variable = 'salinity'") == [(13,)]
+    assert rows("select count(distinct time) from region_stats where variable = 'salinity'") == [(13,)]
     assert rows("select status, count(*) from ingest_runs where variable = 'sst' group by 1") == [("failed", 3)]
 
 
