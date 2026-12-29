@@ -179,7 +179,7 @@
       ? 'https://data.marine.copernicus.eu/product/GLOBAL_ANALYSISFORECAST_BGC_001_028/description'
       : `https://coastwatch.pfeg.noaa.gov/erddap/griddap/${encodeURIComponent(id)}.html`;
     $('sources').innerHTML = 'Data: ' + [...seen].map(([s, id]) => `<a href="${link(id)}">${esc(s)}</a>`).join(' · ') +
-      `. Surface values averaged over each region; land and cloud gaps left out. Land: NASA Blue Marble. Coastlines and relief: Natural Earth. Mode: ${src.mode === 'api' ? 'live API' : 'static snapshot'}.`;
+      `. Surface values averaged over each region; land and cloud gaps left out. Land: NASA Blue Marble. Coastlines and land relief: Natural Earth. Seafloor relief: ETOPO1 (NOAA). Mode: ${src.mode === 'api' ? 'live API' : 'static snapshot'}.`;
   }
 
   // One line saying how fresh the data is, or which layers have stopped refreshing.
@@ -229,7 +229,7 @@
         const c = mapColors(), from = { source: 'squares', 'source-layer': 'squares', minzoom: FINE_ZOOM };
         // Only zoom 2 and 3 tiles exist. Closer in, the map enlarges those: a square has no more detail to show.
         map.addSource('squares', { type: 'vector', tiles: [url], minzoom: 2, maxzoom: 3, promoteId: 'region_id' });
-        map.addLayer({ id: 'squares-fill', type: 'fill', ...from, paint: { 'fill-color': colorExpr(key), 'fill-opacity': 0.9 } }, 'land');
+        map.addLayer({ id: 'squares-fill', type: 'fill', ...from, paint: { 'fill-color': colorExpr(key), 'fill-opacity': 0.9 } }, 'sea-relief');
         map.addLayer({ id: 'squares-line', type: 'line', ...from, paint: { 'line-color': c.grid, 'line-width': 0.5 } }, 'land');
         map.addLayer({ id: 'squares-hi', type: 'line', ...from, paint: outline(c) });
         if (marked?.source === 'squares') mark(marked, { selected: true });   // a new source forgets the selection
@@ -306,11 +306,15 @@
           land: { type: 'geojson', data: land, attribution: 'Natural Earth' },
           // Satellite picture of the land, clear over the sea. Built by pipeline/land_texture.py.
           'land-tiles': { type: 'raster', tiles: [new URL('data/land-tiles/', document.baseURI).href + '{z}/{x}/{y}.webp'], tileSize: 512, maxzoom: 3, attribution: 'NASA Blue Marble' },
+          // Light and shadow of the seafloor, clear elsewhere. Built by pipeline/sea_relief.py.
+          'sea-relief': { type: 'raster', tiles: [new URL('data/sea-relief/', document.baseURI).href + '{z}/{x}/{y}.webp'], tileSize: 512, maxzoom: 3, attribution: 'Seafloor: ETOPO1, NOAA' },
           regions: { type: 'geojson', data: regions, attribution: 'NOAA CoastWatch ERDDAP · E.U. Copernicus Marine Service Information' },
         },
         layers: [
           { id: 'sea', type: 'background', paint: { 'background-color': c.sea } },
           { id: 'regions-fill', type: 'fill', source: 'regions', paint: { 'fill-color': colorExpr(active), 'fill-opacity': 0.9 } },
+          // On top of the colours, under the grid lines: it shades whichever layer is showing.
+          { id: 'sea-relief', type: 'raster', source: 'sea-relief', paint: { 'raster-opacity': 0.75 } },
           { id: 'regions-line', type: 'line', source: 'regions', paint: { 'line-color': c.grid, 'line-width': 0.5 } },
           { id: 'land', type: 'fill', source: 'land', filter: ['==', ['get', 'kind'], 'land'], paint: { 'fill-color': c.land } },
           { id: 'land-picture', type: 'raster', source: 'land-tiles', paint: { 'raster-brightness-max': c.landLight } },
