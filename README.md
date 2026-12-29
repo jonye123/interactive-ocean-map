@@ -128,6 +128,7 @@ pipeline/
   copernicus.py        the Copernicus Marine source (oxygen, pH, nutrients)
   load_snapshot.py     loads web/data/region_stats.json into the database (offline start)
   export_static.py     writes the newest numbers back out to web/data/ for static mode
+  sea_relief.py        one-off: builds the seafloor relief tiles in web/data/sea-relief/
   land_texture.py      one-off: builds the satellite land tiles in web/data/land-tiles/
   db.py                upserts and the ingest_runs log
   status.py            what's loaded per layer, when it last refreshed, and recent failures
@@ -154,4 +155,4 @@ docker-compose.yml     PostGIS + API
 Your Copernicus password stays in `~/.copernicusmarine` on your machine and never goes in the repo.
 Ingest checks for it first and fails fast with a clear message instead of waiting for a typed password.
 
-Land picture: NASA Blue Marble. Coastlines and relief: Natural Earth (both public domain). Chemistry: E.U. Copernicus Marine Service Information. Map rendering: MapLibre GL JS.
+Land picture: NASA Blue Marble. Coastlines and land relief: Natural Earth. Seafloor relief: ETOPO1, NOAA (all public domain). Chemistry: E.U. Copernicus Marine Service Information. Map rendering: MapLibre GL JS.
