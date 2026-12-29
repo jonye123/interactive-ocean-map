@@ -179,7 +179,7 @@
       ? 'https://data.marine.copernicus.eu/product/GLOBAL_ANALYSISFORECAST_BGC_001_028/description'
       : `https://coastwatch.pfeg.noaa.gov/erddap/griddap/${encodeURIComponent(id)}.html`;
     $('sources').innerHTML = 'Data: ' + [...seen].map(([s, id]) => `<a href="${link(id)}">${esc(s)}</a>`).join(' · ') +
-      `. Surface values averaged over each region; land and cloud gaps left out. Coastlines: Natural Earth. Mode: ${src.mode === 'api' ? 'live API' : 'static snapshot'}.`;
+      `. Surface values averaged over each region; land and cloud gaps left out. Land: NASA Blue Marble. Coastlines and relief: Natural Earth. Mode: ${src.mode === 'api' ? 'live API' : 'static snapshot'}.`;
   }
 
   // One line saying how fresh the data is, or which layers have stopped refreshing.
@@ -244,9 +244,10 @@
 
   function mapColors() {
     // Same colours as style.css (CSS light-dark() values can't be handed to MapLibre).
+    // The land colour only shows for a moment, until the satellite tiles have loaded.
     return isDark()
-      ? { sea: '#0d1c24', land: '#1f2c33', coast: '#e08a4f', grid: 'rgba(255,255,255,.12)', ink: '#e6eef1' }
-      : { sea: '#bfe3ee', land: '#fbfbf2', coast: '#a8551b', grid: 'rgba(19,36,46,.15)', ink: '#13242e' };
+      ? { sea: '#0d1c24', land: '#5c6850', landLight: 0.8, coast: '#e08a4f', grid: 'rgba(255,255,255,.12)', ink: '#e6eef1' }
+      : { sea: '#bfe3ee', land: '#505c50', landLight: 1, coast: '#a8551b', grid: 'rgba(19,36,46,.15)', ink: '#13242e' };
   }
 
   // Outline of the square under the pointer, and of the selected one.
@@ -259,6 +260,7 @@
     const c = mapColors();
     map.setPaintProperty('sea', 'background-color', c.sea);
     map.setPaintProperty('land', 'fill-color', c.land);
+    map.setPaintProperty('land-picture', 'raster-brightness-max', c.landLight);
     map.setPaintProperty('coast', 'line-color', c.coast);
     for (const s of ['regions', 'squares']) {
       map.setPaintProperty(`${s}-line`, 'line-color', c.grid);
@@ -282,6 +284,8 @@
         version: 8,
         sources: {
           land: { type: 'geojson', data: land, attribution: 'Natural Earth' },
+          // Satellite picture of the land, clear over the sea. Built by pipeline/land_texture.py.
+          'land-tiles': { type: 'raster', tiles: [new URL('data/land-tiles/', document.baseURI).href + '{z}/{x}/{y}.webp'], tileSize: 512, maxzoom: 3, attribution: 'NASA Blue Marble' },
           regions: { type: 'geojson', data: regions, attribution: 'NOAA CoastWatch ERDDAP · E.U. Copernicus Marine Service Information' },
           // Only zoom 2 and 3 tiles exist. Closer in, the map enlarges those: a square has no more detail to show.
           squares: { type: 'vector', tiles: [], minzoom: 2, maxzoom: 3, promoteId: 'region_id' },
@@ -293,6 +297,7 @@
           { id: 'squares-fill', type: 'fill', ...squares, paint: { 'fill-color': colorExpr(active), 'fill-opacity': 0.9 } },
           { id: 'squares-line', type: 'line', ...squares, paint: { 'line-color': c.grid, 'line-width': 0.5 } },
           { id: 'land', type: 'fill', source: 'land', filter: ['==', ['get', 'kind'], 'land'], paint: { 'fill-color': c.land } },
+          { id: 'land-picture', type: 'raster', source: 'land-tiles', paint: { 'raster-brightness-max': c.landLight } },
           { id: 'coast', type: 'line', source: 'land', filter: ['==', ['get', 'kind'], 'coast'], paint: { 'line-color': c.coast, 'line-width': 1 } },
           { id: 'regions-hi', type: 'line', source: 'regions', paint: outline(c) },
           { id: 'squares-hi', type: 'line', ...squares, paint: outline(c) },
