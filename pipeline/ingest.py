@@ -13,21 +13,24 @@ This is the "batch job" in the system design: it does the slow, heavy work (down
 satellite grids) ahead of time, so the API only reads small precomputed rows.
 
 For each variable and each requested time:
-  1. Ask ERDDAP for that time step, sampled every ~1 degree (the `stride`).
-  2. Drop land / cloud points (ERDDAP returns them as null).
-  3. Put each sample in its region and keep count, mean, min and max.
+  1. Ask ERDDAP for that time step, sampled every ~0.25 degrees (the `stride`).
+  2. Drop land / cloud points (they arrive as NaN, "not a number").
+  3. Put each sample in its 5° and its 1° square and keep count, mean, min and max.
   4. Upsert the result into region_stats, logging the attempt in ingest_runs.
 Each (variable, time) is its own transaction, so one failure doesn't lose the others.
 """
 import argparse
+import io
 import sys
 from datetime import date
 
+import numpy as np
 import requests
+import xarray as xr
 
 import db
-from config import ERDDAP, VARIABLES
-from regions import cell_of, region_id
+from config import CELL_DEG, ERDDAP, FINE_DEG, VARIABLES
+from regions import SIZES, region_id, scheme
 
 
 def griddap_url(cfg, when="last"):
@@ -36,15 +39,21 @@ def griddap_url(cfg, when="last"):
     Latitude and longitude are asked for by position, "first to last, every Nth", not by
     degrees. So it doesn't matter whether a dataset runs north-to-south or south-to-north,
     or counts longitude 0..360 or -180..180.
+
+    ".nc" is NetCDF, a binary format: 4 bytes per number. The same million points as JSON
+    text would be more than ten times bigger.
     """
     s = cfg["stride"]
     t = "[(last)]" if when == "last" else f"[({when}T00:00:00Z)]"
     query = f"{cfg['var']}{t}{cfg['extra']}[0:{s}:last][0:{s}:last]"
-    return f"{ERDDAP}/griddap/{cfg['dataset']}.json?{query}"
+    return f"{ERDDAP}/griddap/{cfg['dataset']}.nc?{query}"
 
 
 def fetch(cfg, when="last"):
-    """Yield (time, lat, lon360, value) for every non-null sample, from the right source."""
+    """One time step as (time, latitudes, longitudes, values), from the right source.
+
+    `values` is a 2-D array, one row per latitude, with NaN where there is no data.
+    """
     if cfg.get("provider") == "copernicus":
         import copernicus  # only needed (and only installed) for Copernicus variables
         return copernicus.fetch(cfg, when)
@@ -55,34 +64,48 @@ def fetch_erddap(cfg, when="last"):
     url = griddap_url(cfg, when)
     print("  GET", url)
     resp = requests.get(url, timeout=300)
-    resp.raise_for_status()
-    table = resp.json()["table"]
-    cols = table["columnNames"]
-    it, ilat, ilon, ival = (cols.index("time"), cols.index("latitude"),
-                            cols.index("longitude"), cols.index(cfg["var"]))
-    for row in table["rows"]:
-        if row[ival] is None:
-            continue
-        yield row[it], row[ilat], row[ilon] % 360, row[ival]
+    if not resp.ok:
+        # ERDDAP explains itself in the body. Keep that: "404" alone doesn't say what is missing.
+        reason = " ".join(resp.text.split())[:300]
+        raise requests.HTTPError(f"{resp.status_code} from {url}: {reason}", response=resp)
+    with xr.open_dataset(io.BytesIO(resp.content), engine="scipy") as ds:
+        return as_grid(ds[cfg["var"]].squeeze())
 
 
-def summarise(samples, valid_ids):
-    """Group samples by region. Returns ({region_id: stats}, newest time seen)."""
-    cells, times = {}, set()
-    for t, lat, lon, v in samples:
-        rid = region_id(*cell_of(lat, lon))
-        if rid not in valid_ids:
-            continue
-        times.add(t)
-        c = cells.setdefault(rid, {"n": 0, "sum": 0.0, "min": v, "max": v})
-        c["n"] += 1
-        c["sum"] += v
-        c["min"] = min(c["min"], v)
-        c["max"] = max(c["max"], v)
-    out = {rid: {"mean": round(c["sum"] / c["n"], 4), "min": round(c["min"], 4),
-                 "max": round(c["max"], 4), "n": c["n"]}
-           for rid, c in cells.items()}
-    return out, (max(times) if times else None)
+def as_grid(da):
+    """A 2-D xarray grid as (time, latitudes, longitudes, values)."""
+    return (str(da["time"].values)[:19] + "Z", da["latitude"].values, da["longitude"].values,
+            da.transpose("latitude", "longitude").values)
+
+
+def summarise(grid, valid_ids, size=CELL_DEG):
+    """Average a grid into squares of `size` degrees. Returns {region_id: stats}.
+
+    Works on whole arrays at once (NumPy) instead of looping over a million points in Python.
+    Every point gets the number of the square it falls in; `bincount` then adds up all points
+    that share a number.
+    """
+    _, lats, lons, values = grid
+    width = int(360 / size)
+    row = np.floor((lats.astype(float) + 90) / size).astype(int)
+    col = np.floor((lons.astype(float) % 360) / size).astype(int)
+    square = (row[:, None] * width + col[None, :]).ravel()
+    v = values.astype(float).ravel()
+    keep = np.isfinite(v)
+    square, v = square[keep], v[keep]
+    n = np.bincount(square)
+    total = np.bincount(square, weights=v)
+    low, high = np.full(n.size, np.inf), np.full(n.size, -np.inf)
+    np.minimum.at(low, square, v)
+    np.maximum.at(high, square, v)
+
+    out = {}
+    for i in np.flatnonzero(n):
+        rid = region_id(i // width * size - 90, i % width * size, size)
+        if rid in valid_ids:
+            out[rid] = {"mean": round(float(total[i] / n[i]), 4), "min": round(float(low[i]), 4),
+                        "max": round(float(high[i]), 4), "n": int(n[i])}
+    return out
 
 
 def mid_months(end, count):
@@ -99,13 +122,19 @@ def mid_months(end, count):
 
 
 def ingest_one(conn, key, cfg, when, valid_ids):
+    """Load one time step of one variable, for both grids, in one transaction."""
     with db.ingest_run(conn, key, when) as run:
-        stats, t = summarise(fetch(cfg, when), valid_ids)
-        if t is None:
+        grid = fetch(cfg, when)
+        t = run["data_time"] = grid[0]
+        counts = []
+        for size in SIZES:
+            stats = summarise(grid, valid_ids, size)
+            counts.append(db.upsert_stats(conn, key, t, stats))
+        if not any(counts):
             raise RuntimeError("no ocean samples returned")
-        run["data_time"] = t
-        run["rows_written"] = db.upsert_stats(conn, key, t, stats)
-    print(f"  {key} @ {t}: {len(stats)} regions")
+        db.drop_older_in_month(conn, key, t, scheme(FINE_DEG))
+        run["rows_written"] = sum(counts)
+    print(f"  {key} @ {t}: {' + '.join(map(str, counts))} regions")
 
 
 def main(argv=None):

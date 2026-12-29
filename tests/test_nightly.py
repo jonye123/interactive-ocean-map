@@ -3,6 +3,7 @@ import os
 import time
 from pathlib import Path
 
+import numpy as np
 import psycopg
 import pytest
 import requests
@@ -44,6 +45,20 @@ def test_temporary_errors_are_retried_with_growing_waits():
     assert len(calls) == 3 and waits[0] < waits[1]
 
 
+def test_a_404_is_retried():
+    work, calls = failing(1, http_error(404))
+    assert nightly.with_retries(work, "x", no_sleep) == "done" and len(calls) == 2
+
+
+def test_the_servers_explanation_is_kept(monkeypatch):
+    resp = requests.Response()
+    resp.status_code, resp._content = 404, b'Error {\n  message="Not Found: no matching results";\n}'
+    monkeypatch.setattr(ingest.requests, "get", lambda *a, **kw: resp)
+    with pytest.raises(requests.HTTPError, match="no matching results") as e:
+        ingest.fetch_erddap(ingest.VARIABLES["sst"])
+    assert e.value.response.status_code == 404
+
+
 def test_gives_up_after_the_last_retry():
     work, calls = failing(99, requests.ConnectionError("no network"))
     with pytest.raises(requests.ConnectionError):
@@ -52,7 +67,7 @@ def test_gives_up_after_the_last_retry():
 
 
 @pytest.mark.parametrize("error", [
-    http_error(404), KeyError("ph"), RuntimeError("Run once: copernicusmarine login")])
+    http_error(400), KeyError("ph"), RuntimeError("Run once: copernicusmarine login")])
 def test_permanent_errors_are_not_retried(error):
     work, calls = failing(99, error)
     with pytest.raises(type(error)):
@@ -98,18 +113,20 @@ def source(monkeypatch):
     monkeypatch.setattr(db, "DATABASE_URL", URL)
 
     class Source:
-        asked, broken = [], {}
+        asked, broken, broken_months = [], {}, set()
 
         def fetch(self, cfg, when="last"):
             key = next(k for k, v in ingest.VARIABLES.items() if v is cfg)
             self.asked.append((key, when))
+            if when[:7] in self.broken_months:
+                raise http_error(404)
             if key in self.broken:
                 raise self.broken[key]
             month = "2026-11" if when == "last" else when[:7]
-            return iter([(f"{month}-16T00:00:00Z", 1.0, 201.0, 27.0)])
+            return (f"{month}-16T00:00:00Z", np.array([1.0]), np.array([201.0]), np.array([[27.0]]))
 
     s = Source()
-    s.asked, s.broken = [], {}
+    s.asked, s.broken, s.broken_months = [], {}, set()
     monkeypatch.setattr(ingest, "fetch", s.fetch)
     return s
 
@@ -123,7 +140,7 @@ def rows(sql):
 def test_first_run_fills_history_and_second_only_checks_newest(source):
     assert nightly.run(["sst"], sleep=no_sleep) == {}
     assert len(source.asked) == 13
-    months = [r[0] for r in rows("select to_char(time at time zone 'UTC', 'YYYY-MM') from region_stats order by 1")]
+    months = [r[0] for r in rows("select to_char(time at time zone 'UTC', 'YYYY-MM') from region_stats where region_id like 'g5%' order by 1")]
     assert months[0] == "2025-11" and months[-1] == "2026-11" and len(months) == 13
     source.asked.clear()
     assert nightly.run(["sst"], sleep=no_sleep) == {}
@@ -169,12 +186,30 @@ def test_the_snapshot_does_not_count_as_fetched(source):
 
 
 @needs_db
+def test_one_bad_month_does_not_block_the_others(source):
+    source.broken_months = {"2026-08"}
+    failed = nightly.run(["sst"], sleep=no_sleep)
+    assert "could not load 2026-08" in failed["sst"]
+    assert rows("select count(distinct time) from region_stats") == [(12,)]
+    source.broken_months, source.asked = set(), []
+    assert nightly.run(["sst"], sleep=no_sleep) == {}         # the next run repairs just that month
+    assert source.asked == [("sst", "last"), ("sst", "2026-08-14")]
+
+
+@needs_db
+def test_two_bad_months_in_a_row_stop_the_backfill(source):
+    source.broken_months = {"2026-08", "2026-07"}
+    assert "2026-08, 2026-07" in nightly.run(["sst"], sleep=no_sleep)["sst"]
+    assert ("sst", "2026-06-14") not in source.asked
+
+
+@needs_db
 def test_one_broken_source_does_not_stop_the_others(source):
     source.broken["sst"] = http_error(503)
     failed = nightly.run(["sst", "salinity"], sleep=no_sleep)
     assert list(failed) == ["sst"]
     assert [a for a in source.asked if a[0] == "sst"] == [("sst", "last")] * 3   # retried, no backfill
-    assert rows("select count(*) from region_stats where variable = 'salinity'") == [(13,)]
+    assert rows("select count(distinct time) from region_stats where variable = 'salinity'") == [(13,)]
     assert rows("select status, count(*) from ingest_runs where variable = 'sst' group by 1") == [("failed", 3)]
 
 

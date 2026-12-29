@@ -6,7 +6,7 @@
 create extension if not exists postgis;
 
 -- The shapes you click on. `scheme` lets several region systems live side by side
--- (today 'grid5'; later 'h3_r3' or 'longhurst') without changing any other table.
+-- (today 'grid5' and 'grid1'; later 'h3_r3' or 'longhurst') without changing any other table.
 create table if not exists regions (
     region_id  text primary key,
     scheme     text not null,
@@ -37,7 +37,7 @@ create table if not exists region_stats (
     mean       double precision not null,
     min        double precision,
     max        double precision,
-    n          integer,                 -- how many ~1 degree samples went into the mean
+    n          integer,                 -- how many samples went into the mean
     primary key (region_id, variable, time)
 );
 -- Second index for the map view: "all regions for sst at time T".

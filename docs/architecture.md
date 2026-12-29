@@ -90,8 +90,9 @@ API and static files. The page works in both modes, which also means the static 
 |---|---|
 | `GET /api/status` | when each variable last refreshed, and which are overdue |
 | `GET /api/variables` | what is measured and which time steps exist |
-| `GET /api/regions` | region shapes (GeoJSON) |
-| `GET /api/map/{variable}?at=` | one number per region for colouring, newest on or before `at` |
+| `GET /api/regions` | 5° region shapes (GeoJSON) |
+| `GET /api/map/{variable}?at=` | one number per 5° region for colouring, newest on or before `at` |
+| `GET /api/tiles/{variable}/{z}/{x}/{y}.mvt?time=` | 1° squares and their values inside one map tile |
 | `GET /api/regions/{id}?at=` | a region's values for every variable |
 | `GET /api/regions/{id}/history?variable=&from=&to=` | time series for the chart |
 | `GET /api/regions/at?lon=&lat=` | which region contains a point |
@@ -102,7 +103,6 @@ Try them all at `http://localhost:8000/docs`; FastAPI generates that page from t
 
 - **A migration tool.** `db/schema.sql` only adds things and is safe to re-run, so the pipeline just re-applies it.
   Renaming or reshaping a table will need a tool that tracks versions (Alembic).
-- **Vector tiles.** 1,950 regions as GeoJSON is ~480 KB, or ~40 KB compressed; fine. Finer regions will need tiles.
 - **Auth and rate limits.** Read-only public data; not needed until it's online.
 
 ## Adding Copernicus: two sources, one interface
@@ -119,7 +119,7 @@ Other choices worth noticing:
 - **Fail fast in unattended jobs.** Without a login the toolbox would stop and wait for typing, hanging a
   nightly run forever. `require_login()` turns that into an immediate, logged error.
 - **Lazy loading.** Slicing the xarray dataset only describes the request; bytes move when `.values` is read,
-  after we have cut it down to one month, one depth and every 4th point.
+  after we have cut it down to one month and one depth.
 - **Observations vs models.** Satellites measure but have gaps; models fill gaps but estimate. The map labels
   model layers so a reader knows which is which.
 
@@ -143,13 +143,15 @@ data plus the 12 months before it) and loads the difference. Missed nights repai
 **Most nights find nothing new, and that's fine.** Most of our sources are monthly. But they publish on no fixed
 day and sometimes correct the newest month, so we ask nightly. Upserts make asking again harmless.
 
-**Retry only what a retry can fix.** A 503, a timeout or a dropped connection may work in a minute; a 404 or a
-missing login will not. Temporary errors get two more tries, after about 30 s and 2 min. The waits grow to give
+**Retry only what a retry can fix.** A 503, a timeout or a dropped connection may work in a minute; a malformed
+request or a missing login will not. The line isn't always clear: a 404 normally means "doesn't exist", but NOAA's
+server has returned one for a month it served minutes later, so we retry those too. Temporary errors get two more tries, after about 30 s and 2 min. The waits grow to give
 a struggling server room (*exponential backoff*) and are slightly random (*jitter*) so clients that failed
 together don't all return together.
 
 **Contain failures.** Each variable is handled on its own, so NOAA being down doesn't stop Copernicus. Within one
-variable we stop at the first step that fails for good: no point asking a dead server for 12 older months.
+variable, a single bad month is skipped so the older ones still load. If the newest data or two months in a row
+fail, we stop: no point asking a dead server for the rest.
 Every attempt has a 10-minute limit, because a job that hangs is worse than one that fails: it reports nothing.
 
 **One run at a time.** A Postgres *advisory lock* makes a second run exit. Postgres releases it when the
@@ -172,7 +174,7 @@ line of latitude crosses a coast, and everything between two crossings is all la
 
 **Ask for positions, not coordinates.** Datasets disagree on longitude (0..360 or -180..180) and on which way latitude
 runs. The old code had a setting per dataset for both. For the whole globe we can ask for "first to last, every
-20th", which means the same thing everywhere. Two settings and a special case disappeared.
+Nth", which means the same thing everywhere. Two settings and a special case disappeared.
 
 **A backfill has to know what "done" means.** The nightly job used to skip a month that had any rows. After
 the map grew, every old month had rows, just only Pacific ones, so the other oceans would have stayed empty forever with no
@@ -189,6 +191,40 @@ you could see the old map until tomorrow. Now the API sends a fingerprint of the
 **Every flat map lies somewhere.** Web Mercator stretches the polar seas enormously, so the map has a globe button. The
 flat view starts at 20°E, through Africa, which keeps every ocean but the Arctic and Southern in one piece.
 
+## Two sizes of squares
+
+The 5° squares averaged away currents and coasts, so there is now a second grid of 1° squares: 43,354 instead of
+1,950. Twenty-two times more of everything breaks things that were fine before, and each one has its own fix.
+
+**Show detail only where it can be seen.** Zoomed out, a 1° square is a couple of pixels wide. So the map draws 5°
+squares until zoom 3 and 1° squares after that. Maps call this *level of detail*. Both sizes are averaged from the same
+download, so they can't disagree about the source.
+
+**Send only what is on screen.** All the 1° shapes in one file would be about 10 MB before compression. Instead the map asks for
+*vector tiles*: the world is cut into 8 × 8 pieces, and it fetches the few it is looking at, 30 KB or so each.
+`/api/tiles` has PostGIS cut out the squares, attach the values and encode them (`ST_AsMVT`). We make tiles on request
+instead of making files ahead of time (PMTiles), because values change nightly and every layer and month would need its own set.
+
+**Sample finely enough.** A 5° square with a sample every 1° has 25 of them. A 1° square would have had one, which is not an
+average. We now take a sample about every 0.25°, 16 per small square. That is a million points per layer and month, so they
+travel as NetCDF (binary, 4 MB) instead of JSON text, and NumPy averages them as whole arrays instead of a Python loop.
+
+**Load in bulk.** 45,000 single INSERTs per layer and month would be slow. `db.py` streams rows into a temporary table with
+COPY, then upserts them in one statement. Same safety as before, one round trip.
+
+**Watch queries that read everything.** "Which months exist?" used `distinct` over all rows: fine at 200,000, slow at 5
+million. It now hops from one month to the next through the index (a *loose index scan*) and takes milliseconds.
+
+**Decide what not to keep.** Salinity has a new value every 3 days, which at 1° means about 5 million rows a year for a map that
+only shows months. The 1° grid keeps one time step per month; the small 5° grid keeps everything.
+
+**Upgrade without a broken in-between.** `/api/map` says whether a month exists at 1° (`tile_time`). If not, the map keeps the
+big squares, so it works all through the first long download. And because the 1° squares are new regions, the
+nightly job sees by itself that every month is due again (see the previous section).
+
+**The antimeridian again.** Our squares use longitudes 0..360 and tiles use -180..180. A square that only *touched* 180° was at first
+included in the tile next door, wrapped around the world, and got smeared across the whole tile. The query now needs real overlap.
+
 ## Choices so far
 
 | Piece | Phase 0 | Phase 1 (now) | Likely next |
@@ -196,14 +232,14 @@ flat view starts at 20°E, through Africa, which keeps every ocean but the Arcti
 | Data access | ERDDAP griddap URLs | + chosen month, + Copernicus Marine (O2, pH, nutrients) | depth levels, Argo floats |
 | Storage | JSON file | PostGIS, history kept | partitions by year if it grows large |
 | API | none | FastAPI, read-only | add caching layer / CDN when deployed |
-| Map | MapLibre + GeoJSON | same, month picker + history chart | vector tiles (PMTiles) for finer regions |
+| Map | MapLibre + GeoJSON | same, month picker + history chart, 1° squares as vector tiles | finer squares near reefs |
 | Scheduling | by hand | nightly job, launchd on the Mac (phase 2) | cron on a server once hosted |
 
 ## Phases
 
 0. Static prototype: one snapshot, five surface variables, 5° grid. Done.
 1. Database + API, keep history. Done.
-2. **Nightly automation** (this). Done. Tiles and more caching wait until finer regions need them.
+2. **Nightly automation** (this). Done, and 1° squares as map tiles.
 3. Deploy online.
 4. Reefs (Allen Coral Atlas, Coral Reef Watch bleaching alerts).
 5. Fish (OBIS occurrences, Global Fishing Watch).
@@ -212,7 +248,7 @@ flat view starts at 20°E, through Africa, which keeps every ocean but the Arcti
 
 - Run `explain analyze` on the history query in `api/main.py` and find the index it uses. Then imagine the
   primary key ordered as (`time, region_id, variable`) and work out why that query would get slower.
-- Try changing `CELL_DEG` in `config.py` to 2.5 and reloading: 4× the regions. Watch the GeoJSON size
-  and map speed. That pressure is what motivates vector tiles.
+- Open the browser's network tab and zoom past level 3. Watch which tiles load, and what happens when you pan or
+  switch layers.
 - Read one ERDDAP URL from `ingest.py` in your browser and change the stride. That is "push the query to the
   data server" in practice.

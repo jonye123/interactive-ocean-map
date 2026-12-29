@@ -6,8 +6,9 @@ Interactive docs at http://localhost:8000/docs once it is running.
 Design notes:
 - The API only *reads*. All writing happens in the pipeline, so a slow NOAA download can
   never slow down a user's click.
-- Every endpoint answers from indexed queries on small tables, so responses stay fast as
-  history grows.
+- Every endpoint answers from indexed queries, so responses stay fast as history grows.
+- There are two grids. The 5° squares are few, so the browser gets all of them at once. The 1°
+  squares are many, so they are served as map tiles: only what is on screen.
 - Responses carry Cache-Control headers: stats can change during an ingest (5 minutes), and
   the variable list must always be fresh (no-cache). Regions are big but rarely change, so the
   browser keeps its copy and asks "still the same?" each time (an ETag).
@@ -44,6 +45,9 @@ async def lifespan(_app):
 
 app = FastAPI(title="Ocean map API", version="0.1.0", lifespan=lifespan)
 app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+
+COARSE, FINE = "grid5", "grid1"   # region schemes, named in pipeline/regions.py
 
 
 def query(sql, params=()):
@@ -92,11 +96,18 @@ def status(response: Response):
 def variables(response: Response):
     """Every variable, with the time steps that have data (newest first)."""
     rows = query("""
-        select v.key, v.label, v.units, v.source, v.dataset,
-               coalesce(array_agg(distinct s.time) filter (where s.time is not null), '{}') as times
-        from variables v left join region_stats s on s.variable = v.key
-        group by v.key order by v.key
+        select v.key, v.label, v.units, v.source, v.dataset, array(
+          with recursive step(time) as (
+            select max(time) from region_stats where variable = v.key
+            union all
+            select (select max(s.time) from region_stats s where s.variable = v.key and s.time < step.time)
+            from step where step.time is not null
+          ) select time from step where time is not null) as times
+        from variables v order by v.key
     """)
+    # "Which times exist?" is about 13 answers hidden in half a million rows per variable. A plain
+    # "distinct" reads every row. This hops through the index instead: newest time, then the
+    # newest before that, and so on (a "loose index scan").
     # This list changes while an ingest is running, so browsers must re-check it every time.
     # (A 5-minute cache here could hide layers that were loaded a minute ago.)
     response.headers["Cache-Control"] = "no-cache"
@@ -106,7 +117,7 @@ def variables(response: Response):
 
 @app.get("/api/regions")
 def regions(request: Request):
-    """All regions as one GeoJSON FeatureCollection, built inside PostGIS."""
+    """All 5° regions as one GeoJSON FeatureCollection, built inside PostGIS."""
     rows = query("""
         select json_build_object(
           'type', 'FeatureCollection',
@@ -115,8 +126,8 @@ def regions(request: Request):
              'id', rn,
              'properties', json_build_object('region_id', region_id, 'name', name, 'scheme', scheme),
              'geometry', ST_AsGeoJSON(geom, 4)::json) order by region_id)) as fc
-        from (select *, row_number() over (order by region_id) - 1 as rn from regions) r
-    """)
+        from (select *, row_number() over (order by region_id) - 1 as rn from regions where scheme = %s) r
+    """, (COARSE,))
     body = json.dumps(rows[0]["fc"], separators=(",", ":")).encode()
     # The tag is a fingerprint of the content. If the browser's copy has the same one, answer
     # "304 Not Modified" with no body. A fixed lifetime would show an outdated grid until it ran out.
@@ -130,13 +141,14 @@ def regions(request: Request):
 
 @app.get("/api/regions/at")
 def region_at(lon: float = Query(..., description="Longitude, -180..360"),
-              lat: float = Query(..., ge=-90, le=90)):
+              lat: float = Query(..., ge=-90, le=90),
+              scheme: str = Query(COARSE, description="Which grid: grid5 or grid1")):
     """Which region contains this point? A spatial query using the GiST index."""
     lon360 = lon % 360  # regions are stored in 0..360 longitudes
     rows = query("""
         select region_id, name from regions
-        where ST_Intersects(geom, ST_SetSRID(ST_Point(%s, %s), 4326)) limit 1
-    """, (lon360, lat))
+        where scheme = %s and ST_Intersects(geom, ST_SetSRID(ST_Point(%s, %s), 4326)) limit 1
+    """, (scheme, lon360, lat))
     if not rows:
         raise HTTPException(404, "No ocean region at that point")
     return rows[0]
@@ -145,16 +157,62 @@ def region_at(lon: float = Query(..., description="Longitude, -180..360"),
 @app.get("/api/map/{variable}")
 def map_values(variable: str, response: Response,
                at: str | None = Query(None, description="ISO time; newest data on or before it. Default: newest")):
-    """One number per region, for colouring the map."""
+    """One number per 5° region, for colouring the map.
+
+    `tile_time` is the time to ask /api/tiles for: the newest 1° data in the same month. It is
+    null if that month has only been loaded at 5°, and then the map keeps the big squares.
+    """
     t = query("""
         select max(time) as t from region_stats
         where variable = %s and (%s::timestamptz is null or time <= %s::timestamptz)
     """, (variable, at, at))[0]["t"]
     if t is None:
         raise HTTPException(404, f"No data for {variable!r}" + (f" on or before {at}" if at else ""))
-    rows = query("select region_id, mean from region_stats where variable = %s and time = %s", (variable, t))
+    rows = query("""
+        select region_id, s.mean from regions r join region_stats s using (region_id)
+        where r.scheme = %s and s.variable = %s and s.time = %s
+    """, (COARSE, variable, t))
+    fine = query("""
+        select s.time from region_stats s join regions r using (region_id)
+        where r.scheme = %s and s.variable = %s
+          and s.time >= date_trunc('month', %s::timestamptz, 'UTC')
+          and s.time < date_trunc('month', %s::timestamptz, 'UTC') + interval '1 month'
+        order by s.time desc limit 1
+    """, (FINE, variable, t, t))
     cache(response, 300)
-    return {"variable": variable, "time": iso(t), "values": {r["region_id"]: r["mean"] for r in rows}}
+    return {"variable": variable, "time": iso(t), "tile_time": iso(fine[0]["time"]) if fine else None, "values": {r["region_id"]: r["mean"] for r in rows}}
+
+
+@app.get("/api/tiles/{variable}/{z}/{x}/{y}.mvt")
+def tile(variable: str, z: int, x: int, y: int,
+         time: datetime = Query(..., description="Exact time step, from tile_time in /api/map")):
+    """The 1° squares inside one map tile, with their values, as a Mapbox Vector Tile.
+
+    A tile address is zoom/column/row: zoom 3 cuts the world into 8 x 8 tiles. PostGIS finds the
+    squares that touch the tile (GiST index), looks up each one's value (primary key), and
+    encodes the result in a compact binary format the map library draws directly.
+    """
+    # Below zoom 2 a tile would hold most of the world, which is what tiles are meant to avoid.
+    if not 2 <= z <= 8 or not (0 <= x < 2 ** z and 0 <= y < 2 ** z):
+        raise HTTPException(404, "No such tile")
+    # Regions use longitudes 0..360, tiles -180..180: shift the western half by a full turn.
+    # The tile's box is shrunk by a hair (ST_Expand) so that squares merely touching its edge are
+    # left out. At 180° such a neighbour would wrap around and be drawn across the whole tile.
+    shift = 360 if x < 2 ** (z - 1) else 0
+    rows = query("""
+        with bounds as (select ST_TileEnvelope(%(z)s, %(x)s, %(y)s) as merc),
+        squares as (
+          select ST_AsMVTGeom(ST_Transform(ST_Translate(r.geom, -%(shift)s, 0), 3857), merc) as geom,
+                 jsonb_strip_nulls(jsonb_build_object('region_id', r.region_id, %(variable)s::text, s.mean)) as props
+          from bounds join regions r
+            on r.scheme = %(fine)s and r.geom && ST_Expand(ST_Translate(ST_Transform(merc, 4326), %(shift)s, 0), -0.0001)
+          left join region_stats s
+            on s.region_id = r.region_id and s.variable = %(variable)s and s.time = %(time)s
+        )
+        select ST_AsMVT(squares, 'squares') as mvt from squares where geom is not null
+    """, {"z": z, "x": x, "y": y, "shift": shift, "variable": variable, "time": time, "fine": FINE})
+    return Response(bytes(rows[0]["mvt"]), media_type="application/vnd.mapbox-vector-tile",
+                    headers={"Cache-Control": "public, max-age=300"})
 
 
 @app.get("/api/regions/{region_id}")

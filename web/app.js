@@ -48,6 +48,11 @@
     },
   };
 
+  // Zoomed out, the map shows 5° squares. From this zoom on it shows 1° squares, which arrive
+  // as map tiles (API mode only): 43,000 squares are too many to send to every browser at once.
+  const FINE_ZOOM = 3;
+  const BASE = new URL('.', location.href).href;
+
   const $ = id => document.getElementById(id);
   const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
   const fmt = (v, d, signed) => (signed && v > 0 ? '+' : '') + v.toFixed(d);
@@ -57,7 +62,7 @@
     return t ? t === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
   };
 
-  let src, regions, active = 'sst', at = '', selected = null, hovered = null, map, shown = null, detailReq = 0;
+  let src, regions, active = 'sst', at = '', selected = null, hovered = null, map, shown = null, detailReq = 0, marked = null, tilesUrl = null;
 
   async function load(path, options) {
     const r = await fetch(path, options);
@@ -72,7 +77,10 @@
     return {
       mode: 'static', regions: rg, variables,
       values: async key => ({ time: st.variables[key].time, values: Object.fromEntries(Object.entries(st.regions).filter(([, r]) => r[key]).map(([id, r]) => [id, r[key].mean])) }),
-      region: async id => Object.fromEntries(Object.entries(st.regions[id] || {}).map(([k, r]) => [k, { ...r, time: st.variables[k].time }])),
+      region: async id => ({
+        name: rg.features.find(f => f.properties.region_id === id)?.properties.name,
+        values: Object.fromEntries(Object.entries(st.regions[id] || {}).map(([k, r]) => [k, { ...r, time: st.variables[k].time }])),
+      }),
       history: async (id, key) => (st.regions[id]?.[key] ? [{ time: st.variables[key].time, mean: st.regions[id][key].mean }] : []),
     };
   }
@@ -86,7 +94,8 @@
     return {
       mode: 'api', regions: rg, variables: Object.fromEntries(vars.map(v => [v.key, v])),
       values: (key, a) => load(`api/map/${encodeURIComponent(key)}${q(a)}`),
-      region: async (id, a) => (await load(`api/regions/${encodeURIComponent(id)}${q(a)}`)).values,
+      region: (id, a) => load(`api/regions/${encodeURIComponent(id)}${q(a)}`),
+      tiles: (key, t) => `${BASE}api/tiles/${encodeURIComponent(key)}/{z}/{x}/{y}.mvt?time=${encodeURIComponent(t)}`,
       // Some sources publish every few days and are refreshed nightly. The chart is monthly,
       // so keep the last point of each month (rows arrive oldest first).
       history: async (id, key) => [...new Map((await load(`api/regions/${encodeURIComponent(id)}/history?variable=${encodeURIComponent(key)}`))
@@ -152,10 +161,9 @@
   async function drawDetail() {
     if (!selected) return;
     const req = ++detailReq; // ignore answers to clicks that were superseded
-    const f = regions.features.find(x => x.properties.region_id === selected);
-    const [vals, hist] = await Promise.all([src.region(selected, at), src.history(selected, active)]);
+    const [{ name, values: vals }, hist] = await Promise.all([src.region(selected, at), src.history(selected, active)]);
     if (req !== detailReq) return;
-    $('detail').innerHTML = `<h2>${esc(f.properties.name)}</h2>` + Object.entries(LAYERS).filter(([k]) => src.variables[k]).map(([k, L]) => {
+    $('detail').innerHTML = `<h2>${esc(name)}</h2>` + Object.entries(LAYERS).filter(([k]) => src.variables[k]).map(([k, L]) => {
       const v = src.variables[k], s = vals[k], on = k === active ? ' on' : '';
       if (!s) return `<div class="row none${on}"><span class="name">${esc(v.label)}</span><span class="val">no data</span></div>`;
       const range = s.min != null ? ` Range in region: ${fmt(s.min, L.dec, L.signed)} to ${fmt(s.max, L.dec, L.signed)}.` : '';
@@ -201,7 +209,46 @@
     }
     map.getSource('regions').setData(regions);
     map.setPaintProperty('regions-fill', 'fill-color', colorExpr(key));
+    paintFine(key);
     drawLegend();
+  }
+
+  // Show the 1° squares for this variable and time. A month that has only been loaded at 5° has
+  // no tiles, and then the 5° squares stay at every zoom.
+  //
+  // Each variable and time gets a new source. Changing the address of an existing one
+  // (setTiles) looks simpler, but if the map moves at that moment, tiles still on their way for
+  // the old address can stay on screen for good.
+  const SQUARE_LAYERS = ['squares-fill', 'squares-line', 'squares-hi'];
+  function paintFine(key) {
+    const url = src.tiles && shown.tile_time ? src.tiles(key, shown.tile_time) : null;
+    if (url !== tilesUrl) {
+      for (const id of SQUARE_LAYERS) if (map.getLayer(id)) map.removeLayer(id);
+      if (map.getSource('squares')) map.removeSource('squares');
+      if (url) {
+        const c = mapColors(), from = { source: 'squares', 'source-layer': 'squares', minzoom: FINE_ZOOM };
+        // Only zoom 2 and 3 tiles exist. Closer in, the map enlarges those: a square has no more detail to show.
+        map.addSource('squares', { type: 'vector', tiles: [url], minzoom: 2, maxzoom: 3, promoteId: 'region_id' });
+        map.addLayer({ id: 'squares-fill', type: 'fill', ...from, paint: { 'fill-color': colorExpr(key), 'fill-opacity': 0.9 } }, 'land');
+        map.addLayer({ id: 'squares-line', type: 'line', ...from, paint: { 'line-color': c.grid, 'line-width': 0.5 } }, 'land');
+        map.addLayer({ id: 'squares-hi', type: 'line', ...from, paint: outline(c) });
+        if (marked?.source === 'squares') mark(marked, { selected: true });   // a new source forgets the selection
+      }
+      tilesUrl = url;
+    }
+    for (const id of ['regions-fill', 'regions-line']) map.setLayerZoomRange(id, 0, url ? FINE_ZOOM : 24);
+    drawGridNote();
+  }
+
+  // Turn the outline of a square on or off.
+  function mark(f, state) {
+    if (f && map.getSource(f.source)) map.setFeatureState(f, state);
+  }
+
+  function drawGridNote() {
+    $('grid').textContent = !tilesUrl ? 'Squares are 5° wide, about 550 km at the equator.'
+      : map.getZoom() < FINE_ZOOM ? 'Squares are 5° wide, about 550 km at the equator. Zoom in for 1° squares.'
+        : 'Squares are 1° wide, about 110 km at the equator.';
   }
 
   function setActive(k) {
@@ -223,14 +270,23 @@
       : { sea: '#bfe3ee', land: '#505c50', landLight: 1, coast: '#a8551b', grid: 'rgba(19,36,46,.15)', ink: '#13242e' };
   }
 
+  // Outline of the square under the pointer, and of the selected one.
+  const outline = c => ({
+    'line-color': ['case', ['boolean', ['feature-state', 'selected'], false], '#d6127e', c.ink],
+    'line-width': ['case', ['boolean', ['feature-state', 'selected'], false], 3, ['boolean', ['feature-state', 'hover'], false], 1.5, 0],
+  });
+
   function restyle() {
     const c = mapColors();
     map.setPaintProperty('sea', 'background-color', c.sea);
     map.setPaintProperty('land', 'fill-color', c.land);
     map.setPaintProperty('land-picture', 'raster-brightness-max', c.landLight);
     map.setPaintProperty('coast', 'line-color', c.coast);
-    map.setPaintProperty('regions-line', 'line-color', c.grid);
-    map.setPaintProperty('regions-hi', 'line-color', ['case', ['boolean', ['feature-state', 'selected'], false], '#d6127e', c.ink]);
+    for (const s of ['regions', 'squares']) {
+      if (!map.getSource(s)) continue;
+      map.setPaintProperty(`${s}-line`, 'line-color', c.grid);
+      map.setPaintProperty(`${s}-hi`, 'line-color', outline(c)['line-color']);
+    }
   }
 
   async function start() {
@@ -259,10 +315,7 @@
           { id: 'land', type: 'fill', source: 'land', filter: ['==', ['get', 'kind'], 'land'], paint: { 'fill-color': c.land } },
           { id: 'land-picture', type: 'raster', source: 'land-tiles', paint: { 'raster-brightness-max': c.landLight } },
           { id: 'coast', type: 'line', source: 'land', filter: ['==', ['get', 'kind'], 'coast'], paint: { 'line-color': c.coast, 'line-width': 1 } },
-          { id: 'regions-hi', type: 'line', source: 'regions', paint: {
-            'line-color': ['case', ['boolean', ['feature-state', 'selected'], false], '#d6127e', c.ink],
-            'line-width': ['case', ['boolean', ['feature-state', 'selected'], false], 3, ['boolean', ['feature-state', 'hover'], false], 1.5, 0],
-          } },
+          { id: 'regions-hi', type: 'line', source: 'regions', paint: outline(c) },
         ],
       },
     });
@@ -278,26 +331,27 @@
       if (map.getZoom() < zoom) map.easeTo({ zoom });
     });
 
-    map.on('mousemove', 'regions-fill', e => {
-      const id = e.features[0].id;
-      if (hovered !== null && hovered !== id) map.setFeatureState({ source: 'regions', id: hovered }, { hover: false });
-      hovered = id;
-      map.setFeatureState({ source: 'regions', id }, { hover: true });
-      map.getCanvas().style.cursor = 'pointer';
-    });
-    map.on('mouseleave', 'regions-fill', () => {
-      if (hovered !== null) map.setFeatureState({ source: 'regions', id: hovered }, { hover: false });
-      hovered = null;
-      map.getCanvas().style.cursor = '';
-    });
-    map.on('click', 'regions-fill', e => {
-      const f = e.features[0];
-      const prev = regions.features.find(x => x.properties.region_id === selected);
-      if (prev) map.setFeatureState({ source: 'regions', id: prev.id }, { selected: false });
-      selected = f.properties.region_id;
-      map.setFeatureState({ source: 'regions', id: f.id }, { selected: true });
-      drawDetail();
-    });
+    // Hover and click work the same on both grids.
+    for (const layer of ['regions-fill', 'squares-fill']) {
+      const target = e => ({ source: e.features[0].source, sourceLayer: e.features[0].sourceLayer, id: e.features[0].id });
+      map.on('mousemove', layer, e => {
+        mark(hovered, { hover: false });
+        mark(hovered = target(e), { hover: true });
+        map.getCanvas().style.cursor = 'pointer';
+      });
+      map.on('mouseleave', layer, () => {
+        mark(hovered, { hover: false });
+        hovered = null;
+        map.getCanvas().style.cursor = '';
+      });
+      map.on('click', layer, e => {
+        mark(marked, { selected: false });
+        mark(marked = target(e), { selected: true });
+        selected = e.features[0].properties.region_id;
+        drawDetail();
+      });
+    }
+    map.on('zoom', drawGridNote);
     map.on('load', () => { $('status').textContent = ''; paint(); });
 
     $('layers').addEventListener('click', e => {

@@ -4,7 +4,6 @@ All writes are "upserts" (insert, or update if the row already exists). That mak
 script idempotent: running it twice gives the same result as running it once, so a failed
 or repeated nightly run never creates duplicates.
 """
-import json
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -24,21 +23,40 @@ def apply_schema(conn):
     conn.execute(SCHEMA.read_text())
 
 
+def bulk_load(cur, table, columns, rows):
+    """Send rows to a temporary table with COPY, Postgres's bulk-loading command.
+
+    Sending 40,000 rows as 40,000 INSERT statements is slow. COPY streams them all at once, and
+    a single INSERT ... SELECT then moves them into the real table. The temporary table is
+    private to this connection and disappears when the transaction ends.
+    """
+    names = ", ".join(columns)
+    cur.execute(f"create temp table if not exists new_{table} on commit drop as select {names} from {table} limit 0")
+    cur.execute(f"truncate new_{table}")
+    with cur.copy(f"copy new_{table} ({names}) from stdin") as copy:
+        for row in rows:
+            copy.write_row(row)
+
+
 def upsert_regions(conn, feature_collection, scheme):
+    def ewkt(ring):
+        return "SRID=4326;MULTIPOLYGON(((" + ",".join(f"{x:g} {y:g}" for x, y in ring) + ")))"
+
     rows = [
-        (f["properties"]["region_id"], scheme, f["properties"]["name"], json.dumps(f["geometry"]))
+        (f["properties"]["region_id"], scheme, f["properties"]["name"], ewkt(f["geometry"]["coordinates"][0]))
         for f in feature_collection["features"]
     ]
-    with conn.cursor() as cur:
-        cur.executemany(
-            """
-            insert into regions (region_id, scheme, name, geom)
-            values (%s, %s, %s, ST_Multi(ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326)))
+    with conn.transaction(), conn.cursor() as cur:
+        bulk_load(cur, "regions", ("region_id", "scheme", "name", "geom"), rows)
+        # The last line skips rows that wouldn't change. The nightly job runs this every night,
+        # and Postgres would otherwise write 40,000 identical new row versions each time.
+        cur.execute("""
+            insert into regions as r (region_id, scheme, name, geom)
+            select region_id, scheme, name, geom from new_regions
             on conflict (region_id) do update
               set scheme = excluded.scheme, name = excluded.name, geom = excluded.geom
-            """,
-            rows,
-        )
+              where (r.scheme, r.name, r.geom) is distinct from (excluded.scheme, excluded.name, excluded.geom)
+        """)
     return len(rows)
 
 
@@ -58,18 +76,32 @@ def upsert_variables(conn, variables):
 
 def upsert_stats(conn, variable, time, stats):
     """stats: {region_id: {"mean":..., "min":..., "max":..., "n":...}} for one time step."""
-    with conn.cursor() as cur:
-        cur.executemany(
-            """
-            insert into region_stats (region_id, variable, time, mean, min, max, n)
-            values (%s, %s, %s, %s, %s, %s, %s)
+    columns = ("region_id", "variable", "time", "mean", "min", "max", "n")
+    with conn.transaction(), conn.cursor() as cur:
+        bulk_load(cur, "region_stats", columns,
+                  ((rid, variable, time, s["mean"], s.get("min"), s.get("max"), s.get("n"))
+                   for rid, s in stats.items()))
+        cur.execute(f"""
+            insert into region_stats ({", ".join(columns)}) select {", ".join(columns)} from new_region_stats
             on conflict (region_id, variable, time) do update
               set mean = excluded.mean, min = excluded.min, max = excluded.max, n = excluded.n
-            """,
-            [(rid, variable, time, s["mean"], s.get("min"), s.get("max"), s.get("n"))
-             for rid, s in stats.items()],
-        )
+        """)
     return len(stats)
+
+
+def drop_older_in_month(conn, variable, time, scheme):
+    """Keep one time step per month for this grid: the one just loaded.
+
+    Salinity has a new time step every 3 days. At 1° that would add millions of rows a year
+    that the map, which is monthly, never shows.
+    """
+    conn.execute("""
+        delete from region_stats s using regions r
+        where r.region_id = s.region_id and r.scheme = %(scheme)s
+          and s.variable = %(variable)s and s.time <> %(time)s
+          and s.time >= date_trunc('month', %(time)s::timestamptz, 'UTC')
+          and s.time < date_trunc('month', %(time)s::timestamptz, 'UTC') + interval '1 month'
+    """, {"scheme": scheme, "variable": variable, "time": time})
 
 
 @contextmanager

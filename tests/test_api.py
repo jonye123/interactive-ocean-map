@@ -9,6 +9,7 @@ import importlib
 import os
 from pathlib import Path
 
+import numpy as np
 import psycopg
 import pytest
 
@@ -29,7 +30,7 @@ def client():
         conn.execute((ROOT / "db" / "schema.sql").read_text())
     db.DATABASE_URL = URL
     with db.connect() as conn:
-        db.upsert_regions(conn, regions.build(), "grid5")
+        regions.load(conn)
         db.upsert_variables(conn, VARIABLES)
         # Two months of temperature for one region, one month for another.
         db.upsert_stats(conn, "sst", "2026-10-16T00:00:00Z", {"g5_0_200": {"mean": 28.0, "min": 27.0, "max": 29.0, "n": 25}})
@@ -60,7 +61,7 @@ def test_regions_geojson(client):
     same = client.get("/api/regions", headers={"If-None-Match": r.headers["etag"]})
     assert same.status_code == 304 and not same.content   # nothing changed: nothing re-sent
     fc = r.json()
-    assert fc["type"] == "FeatureCollection" and len(fc["features"]) > 1500
+    assert fc["type"] == "FeatureCollection" and 1500 < len(fc["features"]) < 2500   # the 1° squares are not in here
     assert {"region_id", "name"} <= fc["features"][0]["properties"].keys()
 
 
@@ -93,14 +94,13 @@ def test_ingest_logs_success_and_failure(client, monkeypatch):
     import ingest
     from config import VARIABLES
 
-    samples = [("2026-09-16T00:00:00Z", 1.0, 201.0, 27.0)]
-    monkeypatch.setattr(ingest, "fetch", lambda cfg, when: iter(samples))
+    grid = ("2026-09-16T00:00:00Z", np.array([1.0]), np.array([201.0]), np.array([[27.0]]))
+    monkeypatch.setattr(ingest, "fetch", lambda cfg, when: grid)
     with db.connect() as conn:
         ingest.ingest_one(conn, "sst", VARIABLES["sst"], "2026-09-15", {"g5_0_200"})
 
         def boom(cfg, when):
             raise RuntimeError("ERDDAP said 503")
-            yield  # pragma: no cover
 
         monkeypatch.setattr(ingest, "fetch", boom)
         with pytest.raises(RuntimeError):
@@ -110,3 +110,40 @@ def test_ingest_logs_success_and_failure(client, monkeypatch):
     assert runs[-1][1] == "failed" and "503" in runs[-1][3]
     hist = client.get("/api/regions/g5_0_200/history", params={"variable": "sst"}).json()
     assert hist[0]["time"] == "2026-09-16T00:00:00Z"
+
+
+def test_fine_squares_come_as_tiles(client):
+    import db
+    import ingest
+    november = "2026-11-16T00:00:00Z"
+    assert client.get("/api/map/sst").json()["tile_time"] is None   # only 5° loaded so far
+    with db.connect() as conn:
+        db.upsert_stats(conn, "sst", "2026-11-04T00:00:00Z", {"g1_1_201": {"mean": 20.0}, "g5_0_200": {"mean": 20.0}})
+        db.upsert_stats(conn, "sst", november, {"g1_1_201": {"mean": 27.25}, "g1_1_5": {"mean": 5.5}})
+        db.drop_older_in_month(conn, "sst", november, "grid1")
+        times = conn.execute("select region_id from region_stats where variable = 'sst' and time = '2026-11-04T00:00:00Z'").fetchall()
+        assert times == [("g5_0_200",)]   # 1° keeps one time step per month, 5° keeps them all
+    now = client.get("/api/map/sst").json()
+    assert now["tile_time"] == november and not any(k.startswith("g1_") for k in now["values"])
+    assert client.get("/api/map/sst", params={"at": "2026-10-31T00:00:00Z"}).json()["tile_time"] is None
+
+    # 1°N 159°W is in the western half of the world: stored at longitude 201, drawn at -159.
+    url = "/api/tiles/sst/3/{}/3.mvt"
+    west = client.get(url.format(0), params={"time": november})
+    assert west.headers["content-type"] == "application/vnd.mapbox-vector-tile"
+    assert b"g1_1_201" in west.content
+    assert np.float64(27.25).tobytes() in west.content or np.float32(27.25).tobytes() in west.content
+    east = client.get(url.format(4), params={"time": november})
+    assert b"g1_1_5" in east.content and b"g1_1_201" not in east.content
+    assert b"g5_" not in west.content
+    assert client.get("/api/tiles/sst/3/8/0.mvt", params={"time": november}).status_code == 404
+    assert client.get("/api/tiles/sst/0/0/0.mvt", params={"time": november}).status_code == 404
+    assert client.get("/api/regions/at", params={"lon": -158.5, "lat": 1.5, "scheme": "grid1"}).json()["region_id"] == "g1_1_201"
+
+
+def test_tiles_on_both_sides_of_the_antimeridian(client):
+    """The square at 180° must not leak into the tile west of it, where it would be drawn stretched."""
+    params = {"time": "2026-11-16T00:00:00Z"}
+    west_of_it, east_of_it = (client.get(f"/api/tiles/sst/3/{x}/3.mvt", params=params).content for x in (7, 0))
+    assert b"g1_9_179" in west_of_it and b"g1_9_180" not in west_of_it
+    assert b"g1_9_180" in east_of_it and b"g1_9_179" not in east_of_it
