@@ -62,7 +62,7 @@
     return t ? t === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
   };
 
-  let src, regions, active = 'sst', at = '', selected = null, hovered = null, map, shown = null, detailReq = 0, tilesUrl = null;
+  let src, regions, active = 'sst', at = '', selected = null, hovered = null, map, shown = null, detailReq = 0, marked = null, tilesUrl = null;
 
   async function load(path, options) {
     const r = await fetch(path, options);
@@ -213,16 +213,36 @@
     drawLegend();
   }
 
-  // Point the 1° layer at the tiles for this variable and time. A month that has only been
-  // loaded at 5° has no tiles, and then the 5° squares stay at every zoom.
+  // Show the 1° squares for this variable and time. A month that has only been loaded at 5° has
+  // no tiles, and then the 5° squares stay at every zoom.
+  //
+  // Each variable and time gets a new source. Changing the address of an existing one
+  // (setTiles) looks simpler, but if the map moves at that moment, tiles still on their way for
+  // the old address can stay on screen for good.
+  const SQUARE_LAYERS = ['squares-fill', 'squares-line', 'squares-hi'];
   function paintFine(key) {
     const url = src.tiles && shown.tile_time ? src.tiles(key, shown.tile_time) : null;
-    if (url && url !== tilesUrl) map.getSource('squares').setTiles([url]);
-    tilesUrl = url;
-    map.setPaintProperty('squares-fill', 'fill-color', colorExpr(key));
-    for (const id of ['squares-fill', 'squares-line', 'squares-hi']) map.setLayoutProperty(id, 'visibility', url ? 'visible' : 'none');
+    if (url !== tilesUrl) {
+      for (const id of SQUARE_LAYERS) if (map.getLayer(id)) map.removeLayer(id);
+      if (map.getSource('squares')) map.removeSource('squares');
+      if (url) {
+        const c = mapColors(), from = { source: 'squares', 'source-layer': 'squares', minzoom: FINE_ZOOM };
+        // Only zoom 2 and 3 tiles exist. Closer in, the map enlarges those: a square has no more detail to show.
+        map.addSource('squares', { type: 'vector', tiles: [url], minzoom: 2, maxzoom: 3, promoteId: 'region_id' });
+        map.addLayer({ id: 'squares-fill', type: 'fill', ...from, paint: { 'fill-color': colorExpr(key), 'fill-opacity': 0.9 } }, 'land');
+        map.addLayer({ id: 'squares-line', type: 'line', ...from, paint: { 'line-color': c.grid, 'line-width': 0.5 } }, 'land');
+        map.addLayer({ id: 'squares-hi', type: 'line', ...from, paint: outline(c) });
+        if (marked?.source === 'squares') mark(marked, { selected: true });   // a new source forgets the selection
+      }
+      tilesUrl = url;
+    }
     for (const id of ['regions-fill', 'regions-line']) map.setLayerZoomRange(id, 0, url ? FINE_ZOOM : 24);
     drawGridNote();
+  }
+
+  // Turn the outline of a square on or off.
+  function mark(f, state) {
+    if (f && map.getSource(f.source)) map.setFeatureState(f, state);
   }
 
   function drawGridNote() {
@@ -263,6 +283,7 @@
     map.setPaintProperty('land-picture', 'raster-brightness-max', c.landLight);
     map.setPaintProperty('coast', 'line-color', c.coast);
     for (const s of ['regions', 'squares']) {
+      if (!map.getSource(s)) continue;
       map.setPaintProperty(`${s}-line`, 'line-color', c.grid);
       map.setPaintProperty(`${s}-hi`, 'line-color', outline(c)['line-color']);
     }
@@ -274,7 +295,6 @@
     regions = src.regions;
     const land = await load('data/land.geojson');
     const c = mapColors();
-    const squares = { source: 'squares', 'source-layer': 'squares', minzoom: FINE_ZOOM, layout: { visibility: 'none' } };
     map = new maplibregl.Map({
       container: 'map',
       // Start the world at 20°E (southern Africa) so no ocean is cut in half by the map's edge.
@@ -287,20 +307,15 @@
           // Satellite picture of the land, clear over the sea. Built by pipeline/land_texture.py.
           'land-tiles': { type: 'raster', tiles: [new URL('data/land-tiles/', document.baseURI).href + '{z}/{x}/{y}.webp'], tileSize: 512, maxzoom: 3, attribution: 'NASA Blue Marble' },
           regions: { type: 'geojson', data: regions, attribution: 'NOAA CoastWatch ERDDAP · E.U. Copernicus Marine Service Information' },
-          // Only zoom 2 and 3 tiles exist. Closer in, the map enlarges those: a square has no more detail to show.
-          squares: { type: 'vector', tiles: [], minzoom: 2, maxzoom: 3, promoteId: 'region_id' },
         },
         layers: [
           { id: 'sea', type: 'background', paint: { 'background-color': c.sea } },
           { id: 'regions-fill', type: 'fill', source: 'regions', paint: { 'fill-color': colorExpr(active), 'fill-opacity': 0.9 } },
           { id: 'regions-line', type: 'line', source: 'regions', paint: { 'line-color': c.grid, 'line-width': 0.5 } },
-          { id: 'squares-fill', type: 'fill', ...squares, paint: { 'fill-color': colorExpr(active), 'fill-opacity': 0.9 } },
-          { id: 'squares-line', type: 'line', ...squares, paint: { 'line-color': c.grid, 'line-width': 0.5 } },
           { id: 'land', type: 'fill', source: 'land', filter: ['==', ['get', 'kind'], 'land'], paint: { 'fill-color': c.land } },
           { id: 'land-picture', type: 'raster', source: 'land-tiles', paint: { 'raster-brightness-max': c.landLight } },
           { id: 'coast', type: 'line', source: 'land', filter: ['==', ['get', 'kind'], 'coast'], paint: { 'line-color': c.coast, 'line-width': 1 } },
           { id: 'regions-hi', type: 'line', source: 'regions', paint: outline(c) },
-          { id: 'squares-hi', type: 'line', ...squares, paint: outline(c) },
         ],
       },
     });
@@ -316,9 +331,7 @@
       if (map.getZoom() < zoom) map.easeTo({ zoom });
     });
 
-    // Hover and click work the same on both grids. `mark` turns an outline on or off.
-    const mark = (f, state) => f && map.setFeatureState(f, state);
-    let marked = null;
+    // Hover and click work the same on both grids.
     for (const layer of ['regions-fill', 'squares-fill']) {
       const target = e => ({ source: e.features[0].source, sourceLayer: e.features[0].sourceLayer, id: e.features[0].id });
       map.on('mousemove', layer, e => {
