@@ -67,10 +67,6 @@ services:
     depends_on:
       db: { condition: service_healthy }
 
-networks:
-  default:
-    enable_ipv6: true            # Docker gives containers IPv4 only, unless asked. Some hosts answer better on IPv6
-
 volumes:
   caddy_data:
   copernicus:
