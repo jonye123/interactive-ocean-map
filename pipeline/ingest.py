@@ -63,7 +63,9 @@ def fetch(cfg, when="last"):
 def fetch_erddap(cfg, when="last"):
     url = griddap_url(cfg, when)
     print("  GET", url)
-    resp = requests.get(url, timeout=300)
+    # Up to 15 s to connect to each of the server's addresses, then up to 300 s of
+    # silence while it prepares the file. One number for both would waste minutes when the server is down.
+    resp = requests.get(url, timeout=(15, 300))
     if not resp.ok:
         # ERDDAP explains itself in the body. Keep that: "404" alone doesn't say what is missing.
         reason = " ".join(resp.text.split())[:300]
