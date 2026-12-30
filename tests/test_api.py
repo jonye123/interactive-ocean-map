@@ -117,7 +117,7 @@ def test_fine_squares_come_as_tiles(client):
     import ingest
     november = "2026-11-16T00:00:00Z"
     assert client.get("/api/map/sst").json()["tile_time"] is None   # only 5° loaded so far
-    with db.connect() as conn:
+    with db.connect() as conn, db.ingest_run(conn, "sst", "last"):
         db.upsert_stats(conn, "sst", "2026-11-04T00:00:00Z", {"g1_1_201": {"mean": 20.0}, "g5_0_200": {"mean": 20.0}})
         db.upsert_stats(conn, "sst", november, {"g1_1_201": {"mean": 27.25}, "g1_1_5": {"mean": 5.5}})
         db.drop_older_in_month(conn, "sst", november, "grid1")
@@ -139,6 +139,25 @@ def test_fine_squares_come_as_tiles(client):
     assert client.get("/api/tiles/sst/3/8/0.mvt", params={"time": november}).status_code == 404
     assert client.get("/api/tiles/sst/0/0/0.mvt", params={"time": november}).status_code == 404
     assert client.get("/api/regions/at", params={"lon": -158.5, "lat": 1.5, "scheme": "grid1"}).json()["region_id"] == "g1_1_201"
+
+
+def test_answers_are_remembered_until_the_next_ingest(client, monkeypatch):
+    import api.main
+    import db
+    sql_run = []
+    real = api.main.query
+    monkeypatch.setattr(api.main, "query", lambda sql, params=(): sql_run.append(sql) or real(sql, params))
+
+    def tile():
+        return client.get("/api/tiles/sst/3/0/3.mvt", params={"time": "2026-11-16T00:00:00Z"}).content
+
+    before = tile()
+    sql_run.clear()
+    assert tile() == before
+    assert not any("ST_AsMVT" in sql for sql in sql_run)   # answered from memory
+    with db.connect() as conn, db.ingest_run(conn, "sst", "last"):
+        db.upsert_stats(conn, "sst", "2026-11-16T00:00:00Z", {"g1_1_202": {"mean": 26.5}})
+    assert tile() != before                                # new data shows up at once
 
 
 def test_tiles_on_both_sides_of_the_antimeridian(client):

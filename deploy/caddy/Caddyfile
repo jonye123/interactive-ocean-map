@@ -1,0 +1,42 @@
+# Caddy is the front door: it gets the HTTPS certificate, renews it, and sends each request on.
+{
+	# Browsers don't name the site when the address is a bare IP. Then use our certificate anyway.
+	default_sni {$SITE_ADDRESS}
+	servers {
+		protocols h1 h2
+	}
+}
+
+{$SITE_ADDRESS} {
+	tls {
+		issuer acme {
+			dir {$ACME_DIRECTORY:https://acme-v02.api.letsencrypt.org/directory}
+			# Certificates that last about 6 days. The only kind Let's Encrypt gives to an IP address,
+			# and it works for domain names too. Caddy renews them by itself.
+			profile shortlived
+		}
+	}
+
+	header {
+		X-Content-Type-Options nosniff
+		-Server
+	}
+
+	@api path /api/* /docs /openapi.json
+	handle @api {
+		reverse_proxy api:8000
+	}
+
+	# Everything else is a plain file, so it never has to bother Python.
+	handle {
+		root /srv
+		encode zstd gzip
+		# The land and seafloor pictures almost never change: browsers keep them for a week without asking.
+		@pictures path /data/land-tiles/* /data/sea-relief/*
+		header @pictures Cache-Control "public, max-age=604800"
+		# Page and code: the browser keeps a copy but asks "still the same?" each time.
+		@pages not path /data/land-tiles/* /data/sea-relief/*
+		header @pages Cache-Control no-cache
+		file_server
+	}
+}
