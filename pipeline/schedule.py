@@ -12,7 +12,7 @@ runs the job when the Mac wakes up. RunAtLoad covers the other case, a Mac that 
 off, by also starting the job at login. nightly.py's --max-age-hours stops that from
 repeating work that was done a few hours ago.
 
-On a Linux server you would skip this file; one cron line running nightly.py does the same.
+On the Linux server this file isn't used: deploy/ocean-map-nightly.timer does the same.
 """
 import argparse
 import os
@@ -104,7 +104,7 @@ def main(argv=None):
     sub.add_parser("uninstall", help="remove the schedule")
     args = p.parse_args(argv)
     if sys.platform != "darwin":
-        sys.exit("This installer is for macOS. On Linux, add a cron line that runs pipeline/nightly.py.")
+        sys.exit("This installer is for macOS. On the server, deploy/setup.sh installs the schedule.")
     if args.command == "install":
         install(*args.at)
     elif args.command == "status":

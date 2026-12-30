@@ -12,6 +12,7 @@ Design notes:
 - Responses carry Cache-Control headers: stats can change during an ingest (5 minutes), and
   the variable list must always be fresh (no-cache). Regions are big but rarely change, so the
   browser keeps its copy and asks "still the same?" each time (an ETag).
+- Answers that everybody asks for are kept in memory until the next ingest (see `cached_query`).
 - Responses are compressed. The regions shrink to a small fraction of their size.
 """
 import hashlib
@@ -19,6 +20,7 @@ import json
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
@@ -53,6 +55,29 @@ COARSE, FINE = "grid5", "grid1"   # region schemes, named in pipeline/regions.py
 def query(sql, params=()):
     with pool.connection() as conn:
         return conn.execute(sql, params).fetchall()
+
+
+def data_version():
+    """Changes whenever an ingest has finished. The ingest log already tells us, and it is tiny."""
+    row = query("select count(*) as runs, max(finished_at) as newest from ingest_runs where status = 'ok'")[0]
+    return row["runs"], row["newest"]
+
+
+@lru_cache(maxsize=1000)   # "least recently used": when it is full, the answer unused for longest goes
+def _remember(_version, sql, params):
+    return query(sql, dict(params))
+
+
+def cached_query(sql, **params):
+    """Like query(), but the same question is only worked out once per data version.
+
+    Deciding when to throw a cached answer away is the hard part of caching. Here the version is
+    part of the question: after an ingest the version is new, so old answers are never found again
+    and fade out by themselves. Nothing has to be cleared, and nobody sees outdated numbers.
+
+    The results are shared between requests, so callers must not change them.
+    """
+    return _remember(data_version(), sql, tuple(params.items()))
 
 
 def iso(t):
@@ -95,7 +120,7 @@ def status(response: Response):
 @app.get("/api/variables")
 def variables(response: Response):
     """Every variable, with the time steps that have data (newest first)."""
-    rows = query("""
+    rows = cached_query("""
         select v.key, v.label, v.units, v.source, v.dataset, array(
           with recursive step(time) as (
             select max(time) from region_stats where variable = v.key
@@ -118,7 +143,7 @@ def variables(response: Response):
 @app.get("/api/regions")
 def regions(request: Request):
     """All 5° regions as one GeoJSON FeatureCollection, built inside PostGIS."""
-    rows = query("""
+    rows = cached_query("""
         select json_build_object(
           'type', 'FeatureCollection',
           'features', json_agg(json_build_object(
@@ -126,8 +151,8 @@ def regions(request: Request):
              'id', rn,
              'properties', json_build_object('region_id', region_id, 'name', name, 'scheme', scheme),
              'geometry', ST_AsGeoJSON(geom, 4)::json) order by region_id)) as fc
-        from (select *, row_number() over (order by region_id) - 1 as rn from regions where scheme = %s) r
-    """, (COARSE,))
+        from (select *, row_number() over (order by region_id) - 1 as rn from regions where scheme = %(scheme)s) r
+    """, scheme=COARSE)
     body = json.dumps(rows[0]["fc"], separators=(",", ":")).encode()
     # The tag is a fingerprint of the content. If the browser's copy has the same one, answer
     # "304 Not Modified" with no body. A fixed lifetime would show an outdated grid until it ran out.
@@ -168,17 +193,17 @@ def map_values(variable: str, response: Response,
     """, (variable, at, at))[0]["t"]
     if t is None:
         raise HTTPException(404, f"No data for {variable!r}" + (f" on or before {at}" if at else ""))
-    rows = query("""
+    rows = cached_query("""
         select region_id, s.mean from regions r join region_stats s using (region_id)
-        where r.scheme = %s and s.variable = %s and s.time = %s
-    """, (COARSE, variable, t))
-    fine = query("""
+        where r.scheme = %(scheme)s and s.variable = %(variable)s and s.time = %(time)s
+    """, scheme=COARSE, variable=variable, time=t)
+    fine = cached_query("""
         select s.time from region_stats s join regions r using (region_id)
-        where r.scheme = %s and s.variable = %s
-          and s.time >= date_trunc('month', %s::timestamptz, 'UTC')
-          and s.time < date_trunc('month', %s::timestamptz, 'UTC') + interval '1 month'
+        where r.scheme = %(scheme)s and s.variable = %(variable)s
+          and s.time >= date_trunc('month', %(time)s::timestamptz, 'UTC')
+          and s.time < date_trunc('month', %(time)s::timestamptz, 'UTC') + interval '1 month'
         order by s.time desc limit 1
-    """, (FINE, variable, t, t))
+    """, scheme=FINE, variable=variable, time=t)
     cache(response, 300)
     return {"variable": variable, "time": iso(t), "tile_time": iso(fine[0]["time"]) if fine else None, "values": {r["region_id"]: r["mean"] for r in rows}}
 
@@ -199,7 +224,7 @@ def tile(variable: str, z: int, x: int, y: int,
     # The tile's box is shrunk by a hair (ST_Expand) so that squares merely touching its edge are
     # left out. At 180° such a neighbour would wrap around and be drawn across the whole tile.
     shift = 360 if x < 2 ** (z - 1) else 0
-    rows = query("""
+    rows = cached_query("""
         with bounds as (select ST_TileEnvelope(%(z)s, %(x)s, %(y)s) as merc),
         squares as (
           select ST_AsMVTGeom(ST_Transform(ST_Translate(r.geom, -%(shift)s, 0), 3857), merc) as geom,
@@ -210,7 +235,7 @@ def tile(variable: str, z: int, x: int, y: int,
             on s.region_id = r.region_id and s.variable = %(variable)s and s.time = %(time)s
         )
         select ST_AsMVT(squares, 'squares') as mvt from squares where geom is not null
-    """, {"z": z, "x": x, "y": y, "shift": shift, "variable": variable, "time": time, "fine": FINE})
+    """, z=z, x=x, y=y, shift=shift, variable=variable, time=time, fine=FINE)
     return Response(bytes(rows[0]["mvt"]), media_type="application/vnd.mapbox-vector-tile",
                     headers={"Cache-Control": "public, max-age=300"})
 

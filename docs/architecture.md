@@ -103,7 +103,7 @@ Try them all at `http://localhost:8000/docs`; FastAPI generates that page from t
 
 - **A migration tool.** `db/schema.sql` only adds things and is safe to re-run, so the pipeline just re-applies it.
   Renaming or reshaping a table will need a tool that tracks versions (Alembic).
-- **Auth and rate limits.** Read-only public data; not needed until it's online.
+- **Auth and rate limits.** Read-only public data. See phase 3 for what protects it online.
 
 ## Adding Copernicus: two sources, one interface
 
@@ -134,7 +134,7 @@ Other choices worth noticing:
 ```
 
 **The scheduler and the job are separate.** `schedule.py` only decides *when*; `nightly.py` only knows *what*.
-Moving to a server later means replacing one launchd entry with one cron line. The job doesn't change.
+On the server, a systemd timer takes launchd's place. The job doesn't change.
 
 **It works from what is missing, not from the date.** A simple job says "it's the 27th, load the 27th", and a
 night when the Mac was off leaves a hole forever. This one compares what we have with what we want (the newest
@@ -225,22 +225,50 @@ nightly job sees by itself that every month is due again (see the previous secti
 **The antimeridian again.** Our squares use longitudes 0..360 and tiles use -180..180. A square that only *touched* 180° was at first
 included in the tile next door, wrapped around the world, and got smeared across the whole tile. The query now needs real overlap.
 
+## Phase 3: online, on one server
+
+```
+ internet --443--> caddy --/api--> api --(cache)--> db <-- pipeline <-- systemd timer, 03:30 UTC
+                     |                               ^
+                     +--> page and pictures          +-- no port open to the internet
+```
+
+**One server, not several.** Database, API and web server share one 4 GB machine. If it breaks, the map is down until it is
+rebuilt. For this map that is a fair trade: spreading out would cost several times more and be harder to run, and nearly all the
+data can be downloaded again. The parts are already separate containers, so moving one to its own machine later is a small step.
+
+**A reverse proxy in front.** Caddy is the only program the internet can talk to. It handles HTTPS and hands out plain files
+itself, and passes on only `/api`. HTTPS also works without a domain name: Let's Encrypt gives certificates to bare IP addresses if
+they last only 6 days, and Caddy renews them.
+
+**Several layers of protection.** Hetzner's firewall opens three ports. The database publishes none, so its password can't
+even be tried from outside. The API's connection is read-only and stops any query after 10 seconds. Each layer assumes the one
+before it has failed. (Why not Ubuntu's own firewall? Docker's published ports bypass it.)
+
+**Three caches, each closer to the visitor.** The API remembers answers, the visitor's browser keeps tiles for 5 minutes, and it
+keeps the land pictures for a week. The API's cache doesn't expire by the clock. Its key includes a *data version* taken from
+`ingest_runs`, so the first question after an ingest misses the cache by design. That avoids choosing between "short, so it rarely
+helps" and "long, so people see old data". The price is one tiny query per request.
+
+**What we skipped:** a CDN (worth it if visitors far from Europe find the map slow; the cache headers are ready for it), a
+staging server, and Kubernetes.
+
 ## Choices so far
 
 | Piece | Phase 0 | Phase 1 (now) | Likely next |
 |---|---|---|---|
 | Data access | ERDDAP griddap URLs | + chosen month, + Copernicus Marine (O2, pH, nutrients) | depth levels, Argo floats |
 | Storage | JSON file | PostGIS, history kept | partitions by year if it grows large |
-| API | none | FastAPI, read-only | add caching layer / CDN when deployed |
+| API | none | FastAPI, read-only | CDN if far-away visitors find it slow |
 | Map | MapLibre + GeoJSON | same, month picker + history chart, 1° squares as vector tiles | finer squares near reefs |
-| Scheduling | by hand | nightly job, launchd on the Mac (phase 2) | cron on a server once hosted |
+| Scheduling | by hand | nightly job, launchd on the Mac (phase 2), systemd timer on the server (phase 3) | alerts when a night fails |
 
 ## Phases
 
 0. Static prototype: one snapshot, five surface variables, 5° grid. Done.
 1. Database + API, keep history. Done.
-2. **Nightly automation** (this). Done, and 1° squares as map tiles.
-3. Deploy online.
+2. Nightly automation. Done, and 1° squares as map tiles.
+3. **Deploy online** (this): one Hetzner server, see [deploy.md](deploy.md).
 4. Reefs (Allen Coral Atlas, Coral Reef Watch bleaching alerts).
 5. Fish (OBIS occurrences, Global Fishing Watch).
 

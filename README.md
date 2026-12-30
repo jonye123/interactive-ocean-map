@@ -20,7 +20,7 @@ and how they have changed month by month:
 The second group comes from a computer model, not a satellite: it has no cloud gaps and covers chemistry
 satellites can't see, but the values are estimates. The model keeps a rolling two-year window.
 
-**Where we are:** phase 2 of the plan: a PostGIS database and a FastAPI service, refreshed by a nightly job.
+**Where we are:** phase 3 of the plan, going online: a PostGIS database and a FastAPI service, refreshed by a nightly job, ready to run on a server.
 See [docs/architecture.md](docs/architecture.md) for how it fits together and why.
 
 ## Run it (phase 1: database + API)
@@ -94,6 +94,11 @@ any layer that hasn't refreshed in two days.
 To refresh by hand: `python pipeline/nightly.py`. [docs/architecture.md](docs/architecture.md#phase-2-the-nightly-job)
 explains the design.
 
+## Put it online
+
+[docs/deploy.md](docs/deploy.md) goes step by step from an empty Hetzner server to the live map: HTTPS, a private
+database, and the nightly job, so your Mac can be off.
+
 ## Run it without the API (phase 0 mode)
 
 The page still works from plain files, using the snapshot in `web/data/` (5° squares, newest month only, no history):
@@ -135,7 +140,10 @@ pipeline/
 api/main.py            FastAPI: read-only endpoints under /api, also serves web/
 web/                   the map page (MapLibre GL JS); works with the API or static files
 tests/                 pytest
-docker-compose.yml     PostGIS + API
+docker-compose.yml     PostGIS + API, on your own computer
+compose.prod.yml       the public server: Caddy + API + PostGIS + the nightly job
+deploy/                server setup script, Caddy config, nightly timer
+docs/deploy.md         how to go live
 ```
 
 ## Assumptions to revisit

@@ -1,0 +1,73 @@
+# The public server. On your own computer, keep using docker-compose.yml.
+# deploy/setup.sh writes the .env file that makes "docker compose" pick this file on the server.
+#
+#   internet -> caddy (HTTPS, page files) -> api (reads, with a cache) -> db <- pipeline (nightly)
+#
+# Only caddy publishes ports. The database can't be reached from outside at all.
+x-defaults: &defaults
+  restart: unless-stopped        # come back after a crash or a reboot
+  logging:                       # without a limit, logs slowly fill the disk
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+services:
+  caddy:
+    <<: *defaults
+    image: caddy:2
+    ports: ["80:80", "443:443"]  # 80 is needed too: it proves to Let's Encrypt that the address is ours
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?run deploy/setup.sh first}
+    volumes:
+      - ./deploy/caddy:/etc/caddy:ro
+      - ./web:/srv:ro
+      - caddy_data:/data         # certificates. Losing them means asking for new ones, which is rate limited
+
+  api:
+    <<: *defaults
+    build: { context: ., dockerfile: api/Dockerfile }
+    user: nobody                 # the only program strangers talk to that has a database password
+    environment:
+      # Two safety limits, set per connection: this service can't write, and no query runs for over 10 s.
+      DATABASE_URL: postgresql://ocean:${POSTGRES_PASSWORD}@db:5432/ocean?options=-c%20default_transaction_read_only%3Don%20-c%20statement_timeout%3D10s
+    depends_on:
+      db: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/api/health', timeout=5)"]
+      interval: 30s
+      start_period: 30s
+      start_interval: 2s
+
+  db:
+    <<: *defaults
+    image: postgis/postgis:16-3.4
+    # Sized for a 4 GB server: Postgres's own defaults assume a much smaller one.
+    command: postgres -c shared_buffers=768MB -c effective_cache_size=2GB -c max_wal_size=2GB
+    environment:
+      POSTGRES_USER: ocean
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run deploy/setup.sh first}
+      POSTGRES_DB: ocean
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      # Over TCP on purpose: during first-time setup Postgres only listens on its local socket.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ocean"]
+      interval: 3s
+      retries: 40
+
+  # Not a running service. The nightly timer starts it with "docker compose run", and it exits when done.
+  pipeline:
+    build: { context: ., dockerfile: pipeline/Dockerfile }
+    profiles: [jobs]
+    mem_limit: 1500m             # a runaway download gets stopped before it can starve the website
+    environment:
+      DATABASE_URL: postgresql://ocean:${POSTGRES_PASSWORD}@db:5432/ocean
+    volumes:
+      - copernicus:/root/.copernicusmarine   # your Copernicus login, saved by "copernicusmarine login"
+    depends_on:
+      db: { condition: service_healthy }
+
+volumes:
+  caddy_data:
+  copernicus:
+  dbdata:
